@@ -3,7 +3,10 @@ package com.cftx.terminal.ui.screens.positions
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.cftx.terminal.data.api.BybitApiResult
 import com.cftx.terminal.data.api.BybitMarketClient
+import com.cftx.terminal.data.api.BybitOpenPosition
+import com.cftx.terminal.data.api.BybitPrivateApiClient
 import com.cftx.terminal.data.api.BybitPublicWebSocket
 import com.cftx.terminal.data.api.Candle
 import com.cftx.terminal.data.api.KlineInterval
@@ -24,8 +27,10 @@ import kotlin.math.max
 import kotlin.math.min
 
 data class PositionsUiState(
-    val totalEquityUsdt: Double = 10_482.50,
-    val todayPnlPercent: Double = 1.38,
+    val totalEquityUsdt: Double = 0.0,
+    val walletAvailableUsdt: Double? = null,
+    val walletMarginUsdt: Double? = null,
+    val todayPnlPercent: Double = 0.0,
     val activePosition: PositionEntity? = null,
     val chartSymbol: String = "BTCUSDT",
     val candles1h: List<Candle> = emptyList(),
@@ -44,10 +49,10 @@ data class PositionsUiState(
     val statusBannerIsError: Boolean = false
 ) {
     val marginUsdt: Double
-        get() = activePosition?.marginUsdt ?: 0.0
+        get() = walletMarginUsdt ?: activePosition?.marginUsdt ?: 0.0
 
     val availableUsdt: Double
-        get() = (totalEquityUsdt - marginUsdt).coerceAtLeast(0.0)
+        get() = walletAvailableUsdt ?: (totalEquityUsdt - marginUsdt).coerceAtLeast(0.0)
 
     val unrealizedPnlUsdt: Double
         get() {
@@ -186,6 +191,7 @@ object PositionsCalculations {
 class PositionsViewModel(
     private val bybitPublicWebSocket: BybitPublicWebSocket,
     private val bybitMarketClient: BybitMarketClient,
+    private val bybitPrivateApiClient: BybitPrivateApiClient,
     private val tradeJournalDao: TradeJournalDao
 ) : ViewModel() {
 
@@ -208,6 +214,120 @@ class PositionsViewModel(
         startFundingCountdownTicker()
         loadCandlesForSymbol("BTCUSDT")
         loadJournalForKey(DEFAULT_JOURNAL_KEY)
+        syncAccountAndPositionsFromBybit()
+    }
+
+    private fun syncAccountAndPositionsFromBybit() {
+        viewModelScope.launch {
+            if (!bybitPrivateApiClient.hasCredentials()) {
+                _uiState.update {
+                    it.copy(
+                        statusBanner = "Connect Bybit API keys in Settings",
+                        statusBannerIsError = false
+                    )
+                }
+                return@launch
+            }
+
+            when (val walletRes = bybitPrivateApiClient.getWalletBalance()) {
+                is BybitApiResult.Success -> {
+                    val w = walletRes.data
+                    val pct = if (w.totalEquityUsdt > 0.0) {
+                        (w.unrealizedPnlUsdt / w.totalEquityUsdt) * 100.0
+                    } else {
+                        0.0
+                    }
+                    _uiState.update {
+                        it.copy(
+                            totalEquityUsdt = w.totalEquityUsdt,
+                            walletAvailableUsdt = w.availableUsdt,
+                            walletMarginUsdt = w.marginUsdt,
+                            todayPnlPercent = pct
+                        )
+                    }
+                }
+                is BybitApiResult.ApiError -> {
+                    _uiState.update {
+                        it.copy(
+                            statusBanner = "Bybit wallet sync: ${walletRes.message}",
+                            statusBannerIsError = true
+                        )
+                    }
+                }
+                is BybitApiResult.MissingApiKeys -> {
+                    _uiState.update {
+                        it.copy(statusBanner = walletRes.message, statusBannerIsError = false)
+                    }
+                }
+                is BybitApiResult.SafetyBlocked -> Unit
+            }
+
+            when (val posRes = bybitPrivateApiClient.getOpenPositions()) {
+                is BybitApiResult.Success -> {
+                    val remoteOpen = posRes.data
+                    if (remoteOpen.isNotEmpty()) {
+                        val existingOpen = _uiState.value.activePosition
+                        val first = remoteOpen.first()
+                        val merged = mapBybitPositionToEntity(first, existingOpen)
+                        tradeJournalDao.upsertPosition(merged)
+                    }
+                }
+                is BybitApiResult.ApiError -> {
+                    _uiState.update {
+                        it.copy(
+                            statusBanner = "Bybit position sync: ${posRes.message}",
+                            statusBannerIsError = true
+                        )
+                    }
+                }
+                is BybitApiResult.MissingApiKeys, is BybitApiResult.SafetyBlocked -> Unit
+            }
+        }
+    }
+
+    private fun mapBybitPositionToEntity(
+        remote: BybitOpenPosition,
+        existing: PositionEntity?
+    ): PositionEntity {
+        val isLong = remote.direction.equals("LONG", ignoreCase = true)
+        val sl = if (remote.stopLossPrice > 0.0) remote.stopLossPrice else existing?.stopLossPrice ?: 0.0
+        val tp2 = if (remote.takeProfitPrice > 0.0) remote.takeProfitPrice else existing?.tp2Price ?: 0.0
+        val riskDist = if (sl > 0.0) abs(remote.entryPrice - sl) else remote.entryPrice * 0.02
+        val tp1 = existing?.tp1Price?.takeIf { it > 0.0 }
+            ?: if (isLong) remote.entryPrice + riskDist * 1.5 else (remote.entryPrice - riskDist * 1.5).coerceAtLeast(0.0)
+        val tp3 = existing?.tp3Price?.takeIf { it > 0.0 }
+            ?: if (isLong) remote.entryPrice + riskDist * 4.0 else (remote.entryPrice - riskDist * 4.0).coerceAtLeast(0.0)
+        val rr = if (riskDist > 0.0 && tp2 > 0.0) abs(tp2 - remote.entryPrice) / riskDist else (existing?.riskRewardRatio ?: 2.5)
+        val riskUsdt = riskDist * remote.sizeBase
+        val equity = _uiState.value.totalEquityUsdt.takeIf { it > 0.0 } ?: 10_000.0
+        val riskPct = (riskUsdt / equity) * 100.0
+
+        return PositionEntity(
+            id = existing?.takeIf { it.symbol == remote.symbol && it.isOpen }?.id
+                ?: "bybit_${remote.symbol}_${remote.direction}",
+            symbol = remote.symbol,
+            baseAsset = remote.baseAsset,
+            direction = remote.direction,
+            leverage = remote.leverage,
+            marginMode = remote.marginMode,
+            entryPrice = remote.entryPrice,
+            sizeBase = remote.sizeBase,
+            marginUsdt = remote.marginUsdt,
+            stopLossPrice = sl,
+            tp1Price = tp1,
+            tp2Price = tp2,
+            tp3Price = tp3,
+            liquidationPrice = remote.liquidationPrice,
+            riskPercent = riskPct,
+            riskAmountUsdt = riskUsdt,
+            riskRewardRatio = rr,
+            tp1Hit = existing?.tp1Hit ?: false,
+            trailingActive = existing?.trailingActive ?: false,
+            isOpen = true,
+            openedAtMs = existing?.openedAtMs ?: System.currentTimeMillis(),
+            journalTagsCsv = existing?.journalTagsCsv ?: "",
+            journalNote = existing?.journalNote ?: ""
+        )
     }
 
     private fun observeOpenPositions() {
@@ -292,6 +412,7 @@ class PositionsViewModel(
 
     fun refreshChart() {
         loadCandlesForSymbol(_uiState.value.chartSymbol)
+        syncAccountAndPositionsFromBybit()
     }
 
     private fun loadCandlesForSymbol(symbol: String) {
@@ -379,14 +500,44 @@ class PositionsViewModel(
 
     fun moveSlToBreakeven() {
         val pos = _uiState.value.activePosition ?: return
-        val updated = pos.copy(stopLossPrice = pos.entryPrice)
-        viewModelScope.launch {
-            tradeJournalDao.updatePosition(updated)
+        if (!bybitPrivateApiClient.hasCredentials()) {
             _uiState.update {
-                it.copy(
-                    statusBanner = "Stop-Loss moved to Breakeven ($${"%.2f".format(Locale.US, pos.entryPrice)}).",
-                    statusBannerIsError = false
+                it.copy(statusBanner = "Connect Bybit API keys in Settings", statusBannerIsError = true)
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(statusBanner = "Updating Stop-Loss to Breakeven on Bybit Mainnet…", statusBannerIsError = false)
+            }
+            when (
+                val res = bybitPrivateApiClient.setTradingStop(
+                    symbol = pos.symbol,
+                    stopLossPrice = pos.entryPrice,
+                    takeProfitPrice = null
                 )
+            ) {
+                is BybitApiResult.Success -> {
+                    tradeJournalDao.updatePosition(pos.copy(stopLossPrice = pos.entryPrice))
+                    _uiState.update {
+                        it.copy(
+                            statusBanner = "Bybit SL updated to Breakeven ($${"%.2f".format(Locale.US, pos.entryPrice)}).",
+                            statusBannerIsError = false
+                        )
+                    }
+                }
+                is BybitApiResult.MissingApiKeys -> {
+                    _uiState.update { it.copy(statusBanner = res.message, statusBannerIsError = true) }
+                }
+                is BybitApiResult.ApiError -> {
+                    _uiState.update {
+                        it.copy(statusBanner = "Bybit SL update failed: ${res.message}", statusBannerIsError = true)
+                    }
+                }
+                is BybitApiResult.SafetyBlocked -> {
+                    _uiState.update { it.copy(statusBanner = res.reason, statusBannerIsError = true) }
+                }
             }
         }
     }
@@ -402,21 +553,62 @@ class PositionsViewModel(
 
     fun executePartialClose(percent: Int) {
         val pos = _uiState.value.activePosition ?: return
-        val fraction = (percent.coerceIn(1, 99)) / 100.0
-        val remainingFraction = 1.0 - fraction
-        val updated = pos.copy(
-            sizeBase = pos.sizeBase * remainingFraction,
-            marginUsdt = pos.marginUsdt * remainingFraction,
-            tp1Hit = if (percent >= 50) true else pos.tp1Hit
-        )
-        viewModelScope.launch {
-            tradeJournalDao.updatePosition(updated)
+        if (!bybitPrivateApiClient.hasCredentials()) {
             _uiState.update {
                 it.copy(
                     showPartialEditDialog = false,
-                    statusBanner = "Partial Close ($percent%) executed on ${pos.symbol}. Remaining size: ${"%.4f".format(Locale.US, updated.sizeBase)} ${pos.baseAsset}.",
+                    statusBanner = "Connect Bybit API keys in Settings",
+                    statusBannerIsError = true
+                )
+            }
+            return
+        }
+
+        val fraction = (percent.coerceIn(1, 99)) / 100.0
+        val closeQty = pos.sizeBase * fraction
+        val remainingFraction = 1.0 - fraction
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    showPartialEditDialog = false,
+                    statusBanner = "Submitting Partial Close ($percent%) reduce-only order to Bybit Mainnet…",
                     statusBannerIsError = false
                 )
+            }
+            when (
+                val res = bybitPrivateApiClient.closePositionMarket(
+                    symbol = pos.symbol,
+                    currentDirection = pos.direction,
+                    qtyBase = closeQty
+                )
+            ) {
+                is BybitApiResult.Success -> {
+                    val updated = pos.copy(
+                        sizeBase = pos.sizeBase * remainingFraction,
+                        marginUsdt = pos.marginUsdt * remainingFraction,
+                        tp1Hit = if (percent >= 50) true else pos.tp1Hit
+                    )
+                    tradeJournalDao.updatePosition(updated)
+                    _uiState.update {
+                        it.copy(
+                            statusBanner = "Bybit Partial Close ($percent%) filled • ID ${res.data.take(10)}",
+                            statusBannerIsError = false
+                        )
+                    }
+                    syncAccountAndPositionsFromBybit()
+                }
+                is BybitApiResult.MissingApiKeys -> {
+                    _uiState.update { it.copy(statusBanner = res.message, statusBannerIsError = true) }
+                }
+                is BybitApiResult.ApiError -> {
+                    _uiState.update {
+                        it.copy(statusBanner = "Bybit Partial Close failed: ${res.message}", statusBannerIsError = true)
+                    }
+                }
+                is BybitApiResult.SafetyBlocked -> {
+                    _uiState.update { it.copy(statusBanner = res.reason, statusBannerIsError = true) }
+                }
             }
         }
     }
@@ -443,24 +635,61 @@ class PositionsViewModel(
             return
         }
 
-        val riskDist = abs(pos.entryPrice - newSl)
-        val newRr = if (riskDist > 0.0) abs(newTp2 - pos.entryPrice) / riskDist else pos.riskRewardRatio
-
-        val updated = pos.copy(
-            stopLossPrice = newSl,
-            tp1Price = newTp1,
-            tp2Price = newTp2,
-            tp3Price = newTp3,
-            riskRewardRatio = newRr
-        )
-        viewModelScope.launch {
-            tradeJournalDao.updatePosition(updated)
+        if (!bybitPrivateApiClient.hasCredentials()) {
             _uiState.update {
                 it.copy(
                     showPartialEditDialog = false,
-                    statusBanner = "Updated SL & TP1/TP2/TP3 levels for ${pos.symbol}.",
+                    statusBanner = "Connect Bybit API keys in Settings",
+                    statusBannerIsError = true
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    showPartialEditDialog = false,
+                    statusBanner = "Updating SL/TP on Bybit Mainnet…",
                     statusBannerIsError = false
                 )
+            }
+            when (
+                val res = bybitPrivateApiClient.setTradingStop(
+                    symbol = pos.symbol,
+                    stopLossPrice = newSl,
+                    takeProfitPrice = newTp2
+                )
+            ) {
+                is BybitApiResult.Success -> {
+                    val riskDist = abs(pos.entryPrice - newSl)
+                    val newRr = if (riskDist > 0.0) abs(newTp2 - pos.entryPrice) / riskDist else pos.riskRewardRatio
+                    val updated = pos.copy(
+                        stopLossPrice = newSl,
+                        tp1Price = newTp1,
+                        tp2Price = newTp2,
+                        tp3Price = newTp3,
+                        riskRewardRatio = newRr
+                    )
+                    tradeJournalDao.updatePosition(updated)
+                    _uiState.update {
+                        it.copy(
+                            statusBanner = "Bybit SL & TP levels updated for ${pos.symbol}.",
+                            statusBannerIsError = false
+                        )
+                    }
+                }
+                is BybitApiResult.MissingApiKeys -> {
+                    _uiState.update { it.copy(statusBanner = res.message, statusBannerIsError = true) }
+                }
+                is BybitApiResult.ApiError -> {
+                    _uiState.update {
+                        it.copy(statusBanner = "Bybit SL/TP edit failed: ${res.message}", statusBannerIsError = true)
+                    }
+                }
+                is BybitApiResult.SafetyBlocked -> {
+                    _uiState.update { it.copy(statusBanner = res.reason, statusBannerIsError = true) }
+                }
             }
         }
     }
@@ -477,35 +706,75 @@ class PositionsViewModel(
     fun confirmClosePosition100() {
         val state = _uiState.value
         val pos = state.activePosition ?: return
-        val exitPrice = state.livePrice ?: pos.entryPrice
-        val realizedPnl = PositionsCalculations.calculateUnrealizedPnl(
-            direction = pos.direction,
-            entryPrice = pos.entryPrice,
-            markPrice = exitPrice,
-            sizeBase = pos.sizeBase
-        )
-        val realizedPct = if (pos.marginUsdt > 0.0) (realizedPnl / pos.marginUsdt) * 100.0 else 0.0
-        val estimatedFee = (pos.sizeBase * exitPrice) * 0.00055 // Bybit taker fee 0.055%
-        val closed = pos.copy(
-            isOpen = false,
-            closedAtMs = System.currentTimeMillis(),
-            exitPrice = exitPrice,
-            realizedPnlUsdt = realizedPnl,
-            realizedPnlPercent = realizedPct,
-            feeUsdt = estimatedFee,
-            closeReason = "Manual Close (100%)",
-            journalTagsCsv = TradeJournalEntity.encodeTags(state.selectedJournalTags),
-            journalNote = state.journalNote
-        )
 
-        viewModelScope.launch {
-            tradeJournalDao.updatePosition(closed)
+        if (!bybitPrivateApiClient.hasCredentials()) {
             _uiState.update {
                 it.copy(
                     showCloseConfirmDialog = false,
-                    statusBanner = "Closed 100% ${pos.symbol} at $${"%.2f".format(Locale.US, exitPrice)} (PnL: ${if (realizedPnl >= 0) "+" else ""}${"%.2f".format(Locale.US, realizedPnl)} USDT).",
+                    statusBanner = "Connect Bybit API keys in Settings",
+                    statusBannerIsError = true
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    showCloseConfirmDialog = false,
+                    statusBanner = "Closing 100% ${pos.symbol} on Bybit Mainnet…",
                     statusBannerIsError = false
                 )
+            }
+
+            when (
+                val res = bybitPrivateApiClient.closePositionMarket(
+                    symbol = pos.symbol,
+                    currentDirection = pos.direction,
+                    qtyBase = pos.sizeBase
+                )
+            ) {
+                is BybitApiResult.Success -> {
+                    val exitPrice = state.livePrice ?: pos.entryPrice
+                    val realizedPnl = PositionsCalculations.calculateUnrealizedPnl(
+                        direction = pos.direction,
+                        entryPrice = pos.entryPrice,
+                        markPrice = exitPrice,
+                        sizeBase = pos.sizeBase
+                    )
+                    val realizedPct = if (pos.marginUsdt > 0.0) (realizedPnl / pos.marginUsdt) * 100.0 else 0.0
+                    val estimatedFee = (pos.sizeBase * exitPrice) * 0.00055
+                    val closed = pos.copy(
+                        isOpen = false,
+                        closedAtMs = System.currentTimeMillis(),
+                        exitPrice = exitPrice,
+                        realizedPnlUsdt = realizedPnl,
+                        realizedPnlPercent = realizedPct,
+                        feeUsdt = estimatedFee,
+                        closeReason = "Manual Close (100%)",
+                        journalTagsCsv = TradeJournalEntity.encodeTags(state.selectedJournalTags),
+                        journalNote = state.journalNote
+                    )
+                    tradeJournalDao.updatePosition(closed)
+                    _uiState.update {
+                        it.copy(
+                            statusBanner = "Closed 100% ${pos.symbol} at $${"%.2f".format(Locale.US, exitPrice)} (PnL: ${if (realizedPnl >= 0) "+" else ""}${"%.2f".format(Locale.US, realizedPnl)} USDT) • Saved to History.",
+                            statusBannerIsError = false
+                        )
+                    }
+                    syncAccountAndPositionsFromBybit()
+                }
+                is BybitApiResult.MissingApiKeys -> {
+                    _uiState.update { it.copy(statusBanner = res.message, statusBannerIsError = true) }
+                }
+                is BybitApiResult.ApiError -> {
+                    _uiState.update {
+                        it.copy(statusBanner = "Bybit Close 100% failed: ${res.message}", statusBannerIsError = true)
+                    }
+                }
+                is BybitApiResult.SafetyBlocked -> {
+                    _uiState.update { it.copy(statusBanner = res.reason, statusBannerIsError = true) }
+                }
             }
         }
     }
@@ -513,6 +782,7 @@ class PositionsViewModel(
     class Factory(
         private val bybitPublicWebSocket: BybitPublicWebSocket,
         private val bybitMarketClient: BybitMarketClient,
+        private val bybitPrivateApiClient: BybitPrivateApiClient,
         private val tradeJournalDao: TradeJournalDao
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
@@ -520,6 +790,7 @@ class PositionsViewModel(
             return PositionsViewModel(
                 bybitPublicWebSocket = bybitPublicWebSocket,
                 bybitMarketClient = bybitMarketClient,
+                bybitPrivateApiClient = bybitPrivateApiClient,
                 tradeJournalDao = tradeJournalDao
             ) as T
         }

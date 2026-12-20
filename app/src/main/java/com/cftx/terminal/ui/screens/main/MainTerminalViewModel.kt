@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.cftx.terminal.data.api.BybitApiClient
 import com.cftx.terminal.data.api.BybitMarketClient
+import com.cftx.terminal.data.api.BybitPrivateApiClient
 import com.cftx.terminal.data.api.BybitPublicWebSocket
 import com.cftx.terminal.data.api.MarketStreamState
 import com.cftx.terminal.data.local.RiskSettingsStore
@@ -37,6 +38,7 @@ class MainTerminalViewModel(
     val secureVault: SecureVault,
     val riskSettingsStore: RiskSettingsStore,
     val bybitApiClient: BybitApiClient,
+    val bybitPrivateApiClient: BybitPrivateApiClient,
     val bybitMarketClient: BybitMarketClient,
     val bybitPublicWebSocket: BybitPublicWebSocket,
     val strategyEngine: StrategyEngine,
@@ -188,6 +190,7 @@ class MainTerminalViewModel(
         private val secureVault: SecureVault,
         private val riskSettingsStore: RiskSettingsStore,
         private val bybitApiClient: BybitApiClient,
+        private val bybitPrivateApiClient: BybitPrivateApiClient,
         private val bybitMarketClient: BybitMarketClient,
         private val bybitPublicWebSocket: BybitPublicWebSocket,
         private val strategyEngine: StrategyEngine,
@@ -201,6 +204,7 @@ class MainTerminalViewModel(
                 secureVault = secureVault,
                 riskSettingsStore = riskSettingsStore,
                 bybitApiClient = bybitApiClient,
+                bybitPrivateApiClient = bybitPrivateApiClient,
                 bybitMarketClient = bybitMarketClient,
                 bybitPublicWebSocket = bybitPublicWebSocket,
                 strategyEngine = strategyEngine,

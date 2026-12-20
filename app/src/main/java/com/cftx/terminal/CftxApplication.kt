@@ -3,7 +3,9 @@ package com.cftx.terminal
 import android.app.Application
 import com.cftx.terminal.data.api.BybitApiClient
 import com.cftx.terminal.data.api.BybitMarketClient
+import com.cftx.terminal.data.api.BybitPrivateApiClient
 import com.cftx.terminal.data.api.BybitPublicWebSocket
+import com.cftx.terminal.data.api.SecureVaultCredentialsProvider
 import com.cftx.terminal.data.local.CftxDatabase
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SecureVault
@@ -23,6 +25,9 @@ class CftxApplication : Application() {
         private set
 
     lateinit var bybitApiClient: BybitApiClient
+        private set
+
+    lateinit var bybitPrivateApiClient: BybitPrivateApiClient
         private set
 
     lateinit var bybitMarketClient: BybitMarketClient
@@ -46,6 +51,10 @@ class CftxApplication : Application() {
         riskSettingsStore = RiskSettingsStore(this)
         database = CftxDatabase.getInstance(this)
         bybitApiClient = BybitApiClient()
+        bybitPrivateApiClient = BybitPrivateApiClient(
+            credentialsProvider = SecureVaultCredentialsProvider(secureVault),
+            riskSettingsProvider = { riskSettingsStore.settings.value }
+        )
         bybitMarketClient = BybitMarketClient()
         bybitPublicWebSocket = BybitPublicWebSocket()
         strategyEngine = StrategyEngine()

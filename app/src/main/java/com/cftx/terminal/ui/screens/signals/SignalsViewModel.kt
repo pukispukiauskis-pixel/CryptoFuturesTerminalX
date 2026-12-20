@@ -3,12 +3,17 @@ package com.cftx.terminal.ui.screens.signals
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.cftx.terminal.data.api.BybitApiResult
 import com.cftx.terminal.data.api.BybitMarketClient
+import com.cftx.terminal.data.api.BybitPrivateApiClient
 import com.cftx.terminal.data.api.BybitPublicWebSocket
 import com.cftx.terminal.data.api.Candle
 import com.cftx.terminal.data.api.KlineInterval
 import com.cftx.terminal.data.api.LiveTicker
 import com.cftx.terminal.data.api.WsConnectionStatus
+import com.cftx.terminal.data.local.PositionEntity
+import com.cftx.terminal.data.local.RiskSettingsStore
+import com.cftx.terminal.data.local.TradeJournalDao
 import com.cftx.terminal.domain.engine.IsolatedFuturesCalculation
 import com.cftx.terminal.domain.engine.IsolatedFuturesInput
 import com.cftx.terminal.domain.engine.PairScanResult
@@ -26,13 +31,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 data class AccountBalanceSummary(
-    val totalEquityUsdt: Double = 10_482.50,
-    val availableUsdt: Double = 9_210.00,
-    val marginUsdt: Double = 1_272.50,
-    val todayPnlUsdt: Double = 142.80,
-    val todayPnlPercent: Double = 1.38
+    val totalEquityUsdt: Double = 0.0,
+    val availableUsdt: Double = 0.0,
+    val marginUsdt: Double = 0.0,
+    val todayPnlUsdt: Double = 0.0,
+    val todayPnlPercent: Double = 0.0
 )
 
 data class SniperSignal(
@@ -73,7 +79,10 @@ data class SignalsUiState(
 class SignalsViewModel(
     private val bybitPublicWebSocket: BybitPublicWebSocket,
     private val bybitMarketClient: BybitMarketClient,
-    private val strategyEngine: StrategyEngine
+    private val bybitPrivateApiClient: BybitPrivateApiClient,
+    private val strategyEngine: StrategyEngine,
+    private val tradeJournalDao: TradeJournalDao,
+    private val riskSettingsStore: RiskSettingsStore
 ) : ViewModel() {
 
     private val riskPresets = listOf(0.5, 1.0, 1.5, 2.0)
@@ -82,14 +91,90 @@ class SignalsViewModel(
     private val detectedSignals = mutableListOf<SniperSignal>()
     private val rejectedSignalIds = mutableSetOf<String>()
 
-    private val _uiState = MutableStateFlow(SignalsUiState())
+    private val _uiState = MutableStateFlow(
+        SignalsUiState(
+            riskPercent = riskSettingsStore.settings.value.defaultRiskPercent,
+            leverage = 10.coerceAtMost(riskSettingsStore.settings.value.maxLeverage)
+        )
+    )
     val uiState: StateFlow<SignalsUiState> = _uiState.asStateFlow()
 
     init {
         bybitPublicWebSocket.connect()
         observeLiveMarketStream()
+        observeRiskDefaults()
+        refreshWalletBalance()
         startExpiryTicker()
         startPeriodicScanner()
+    }
+
+    private fun observeRiskDefaults() {
+        viewModelScope.launch {
+            riskSettingsStore.settings.collect { settings ->
+                _uiState.update { state ->
+                    val clampedLev = state.leverage.coerceAtMost(settings.maxLeverage)
+                    val calc = state.activeSignal?.let {
+                        compute(state.balance, it, clampedLev, settings.defaultRiskPercent)
+                    }
+                    state.copy(
+                        riskPercent = settings.defaultRiskPercent,
+                        leverage = clampedLev,
+                        calculation = calc
+                    )
+                }
+            }
+        }
+    }
+
+    private fun refreshWalletBalance() {
+        viewModelScope.launch {
+            if (!bybitPrivateApiClient.hasCredentials()) {
+                _uiState.update {
+                    it.copy(
+                        actionBanner = "Connect Bybit API keys in Settings",
+                        actionBannerIsError = false
+                    )
+                }
+                return@launch
+            }
+            when (val res = bybitPrivateApiClient.getWalletBalance()) {
+                is BybitApiResult.Success -> {
+                    val w = res.data
+                    val pct = if (w.totalEquityUsdt > 0.0) {
+                        (w.unrealizedPnlUsdt / w.totalEquityUsdt) * 100.0
+                    } else {
+                        0.0
+                    }
+                    val updatedBalance = AccountBalanceSummary(
+                        totalEquityUsdt = w.totalEquityUsdt,
+                        availableUsdt = w.availableUsdt,
+                        marginUsdt = w.marginUsdt,
+                        todayPnlUsdt = w.unrealizedPnlUsdt,
+                        todayPnlPercent = pct
+                    )
+                    _uiState.update { state ->
+                        val calc = state.activeSignal?.let {
+                            compute(updatedBalance, it, state.leverage, state.riskPercent)
+                        }
+                        state.copy(balance = updatedBalance, calculation = calc)
+                    }
+                }
+                is BybitApiResult.MissingApiKeys -> {
+                    _uiState.update {
+                        it.copy(actionBanner = res.message, actionBannerIsError = false)
+                    }
+                }
+                is BybitApiResult.ApiError -> {
+                    _uiState.update {
+                        it.copy(
+                            actionBanner = "Bybit balance sync: ${res.message}",
+                            actionBannerIsError = true
+                        )
+                    }
+                }
+                is BybitApiResult.SafetyBlocked -> Unit
+            }
+        }
     }
 
     private fun observeLiveMarketStream() {
@@ -133,6 +218,7 @@ class SignalsViewModel(
 
     fun rescanNow() {
         rejectedSignalIds.clear()
+        refreshWalletBalance()
         viewModelScope.launch {
             scanMarket(manual = true)
         }
@@ -150,6 +236,8 @@ class SignalsViewModel(
         val currentState = _uiState.value
         val nowMs = System.currentTimeMillis()
         val errors = mutableListOf<String>()
+        val evalEquity = currentState.balance.totalEquityUsdt.takeIf { it > 0.0 } ?: 10_000.0
+        val evalAvail = currentState.balance.availableUsdt.takeIf { it > 0.0 } ?: evalEquity
 
         val results = coroutineScope {
             trackedSymbols.map { symbol ->
@@ -179,8 +267,8 @@ class SignalsViewModel(
                         symbol = symbol,
                         candles1h = closed1h,
                         candles4h = closed4h,
-                        equityUsdt = currentState.balance.totalEquityUsdt,
-                        availableBalanceUsdt = currentState.balance.availableUsdt,
+                        equityUsdt = evalEquity,
+                        availableBalanceUsdt = evalAvail,
                         riskPercent = currentState.riskPercent,
                         leverage = currentState.leverage,
                         nowMs = nowMs
@@ -236,7 +324,7 @@ class SignalsViewModel(
             strategyName = strategyName,
             entryPrice = entryPrice,
             stopLossPrice = stopLossPrice,
-            takeProfitPrice = tp2Price, // Primary R:R 1:2.5 (>= 1:2.0)
+            takeProfitPrice = tp2Price,
             tp1Price = tp1Price,
             tp2Price = tp2Price,
             tp3Price = tp3Price,
@@ -245,7 +333,8 @@ class SignalsViewModel(
     }
 
     fun onLeverageChanged(newLeverage: Int) {
-        val clamped = newLeverage.coerceIn(1, 50)
+        val maxLev = riskSettingsStore.settings.value.maxLeverage
+        val clamped = newLeverage.coerceIn(1, maxLev)
         _uiState.update { state ->
             val calc = state.activeSignal?.let {
                 compute(state.balance, it, clamped, state.riskPercent)
@@ -253,7 +342,12 @@ class SignalsViewModel(
             state.copy(
                 leverage = clamped,
                 calculation = calc,
-                actionBanner = null
+                actionBanner = if (newLeverage > maxLev) {
+                    "Leverage capped at ${maxLev}X (Max Leverage in Settings)."
+                } else {
+                    null
+                },
+                actionBannerIsError = false
             )
         }
     }
@@ -301,6 +395,17 @@ class SignalsViewModel(
         val state = _uiState.value
         val signal = state.activeSignal ?: return
         val calc = state.calculation ?: return
+
+        if (!bybitPrivateApiClient.hasCredentials()) {
+            _uiState.update {
+                it.copy(
+                    actionBanner = "Connect Bybit API keys in Settings",
+                    actionBannerIsError = true
+                )
+            }
+            return
+        }
+
         if (!calc.canConfirm) {
             val reason = when {
                 !calc.hasValidStopLoss -> "Order blocked: mandatory Stop-Loss is missing or invalid."
@@ -312,55 +417,175 @@ class SignalsViewModel(
             return
         }
 
-        val updatedBalance = state.balance.copy(
-            availableUsdt = (state.balance.availableUsdt - calc.requiredMarginUsdt).coerceAtLeast(0.0),
-            marginUsdt = state.balance.marginUsdt + calc.requiredMarginUsdt
-        )
-        val summary = "Queued ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated) • Margin $${"%.2f".format(calc.requiredMarginUsdt)} USDT"
-
         _uiState.update {
             it.copy(
-                balance = updatedBalance,
-                calculation = compute(updatedBalance, signal, it.leverage, it.riskPercent),
-                actionBanner = summary,
+                actionBanner = "Submitting ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated) to Bybit Mainnet…",
                 actionBannerIsError = false
             )
+        }
+
+        viewModelScope.launch {
+            val result = bybitPrivateApiClient.openIsolatedPosition(
+                symbol = signal.symbol,
+                direction = signal.direction,
+                leverage = state.leverage,
+                qtyBase = calc.positionSizeBase,
+                entryPrice = signal.entryPrice,
+                stopLossPrice = signal.stopLossPrice,
+                takeProfitPrice = signal.takeProfitPrice,
+                equityUsdt = state.balance.totalEquityUsdt,
+                availableBalanceUsdt = state.balance.availableUsdt,
+                riskPercent = state.riskPercent
+            )
+
+            when (result) {
+                is BybitApiResult.Success -> {
+                    val now = System.currentTimeMillis()
+                    val posEntity = PositionEntity(
+                        id = result.data,
+                        symbol = signal.symbol,
+                        baseAsset = signal.baseAsset,
+                        direction = signal.direction.name,
+                        leverage = state.leverage,
+                        marginMode = "Isolated",
+                        entryPrice = state.liveTickers[signal.symbol]?.lastPrice ?: signal.entryPrice,
+                        sizeBase = calc.positionSizeBase,
+                        marginUsdt = calc.requiredMarginUsdt,
+                        stopLossPrice = signal.stopLossPrice ?: 0.0,
+                        tp1Price = signal.tp1Price,
+                        tp2Price = signal.tp2Price,
+                        tp3Price = signal.tp3Price,
+                        liquidationPrice = calc.liquidationPrice,
+                        riskPercent = state.riskPercent,
+                        riskAmountUsdt = calc.riskAmountUsdt,
+                        riskRewardRatio = calc.riskRewardRatio,
+                        isOpen = true,
+                        openedAtMs = now
+                    )
+                    tradeJournalDao.upsertPosition(posEntity)
+                    _uiState.update {
+                        it.copy(
+                            actionBanner = "Order Executed: ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated) • ID ${result.data.take(10)}",
+                            actionBannerIsError = false
+                        )
+                    }
+                    refreshWalletBalance()
+                }
+                is BybitApiResult.MissingApiKeys -> {
+                    _uiState.update {
+                        it.copy(actionBanner = result.message, actionBannerIsError = true)
+                    }
+                }
+                is BybitApiResult.SafetyBlocked -> {
+                    _uiState.update {
+                        it.copy(actionBanner = result.reason, actionBannerIsError = true)
+                    }
+                }
+                is BybitApiResult.ApiError -> {
+                    _uiState.update {
+                        it.copy(
+                            actionBanner = "Bybit Order Error: ${result.message}",
+                            actionBannerIsError = true
+                        )
+                    }
+                }
+            }
         }
     }
 
     fun onOneTapSlToBreakeven() {
-        _uiState.update {
-            it.copy(
-                actionBanner = "One-Tap Command: Stop-Loss moved to Breakeven on active positions.",
-                actionBannerIsError = false
-            )
+        executeOneTapAction("SL → Breakeven") { positions ->
+            var updatedCount = 0
+            for (pos in positions) {
+                val res = bybitPrivateApiClient.setTradingStop(
+                    symbol = pos.symbol,
+                    stopLossPrice = pos.entryPrice,
+                    takeProfitPrice = null
+                )
+                if (res is BybitApiResult.Success) updatedCount++
+            }
+            "SL moved to Breakeven on $updatedCount Bybit Mainnet position(s)."
         }
     }
 
     fun onOneTapPartialClose() {
-        _uiState.update {
-            it.copy(
-                actionBanner = "One-Tap Command: Partial Close (50%) market reduce-only dispatched.",
-                actionBannerIsError = false
-            )
+        executeOneTapAction("Partial Close (50%)") { positions ->
+            var closedCount = 0
+            for (pos in positions) {
+                val res = bybitPrivateApiClient.closePositionMarket(
+                    symbol = pos.symbol,
+                    currentDirection = pos.direction,
+                    qtyBase = pos.sizeBase * 0.5
+                )
+                if (res is BybitApiResult.Success) closedCount++
+            }
+            refreshWalletBalance()
+            "Partial Close (50%) dispatched on $closedCount Bybit Mainnet position(s)."
         }
     }
 
     fun onOneTapCloseAll() {
-        _uiState.update { state ->
-            val releasedBalance = state.balance.copy(
-                availableUsdt = state.balance.totalEquityUsdt,
-                marginUsdt = 0.0
-            )
-            val calc = state.activeSignal?.let {
-                compute(releasedBalance, it, state.leverage, state.riskPercent)
+        executeOneTapAction("Close All") { positions ->
+            var closedCount = 0
+            for (pos in positions) {
+                val res = bybitPrivateApiClient.closePositionMarket(
+                    symbol = pos.symbol,
+                    currentDirection = pos.direction,
+                    qtyBase = pos.sizeBase
+                )
+                if (res is BybitApiResult.Success) closedCount++
             }
-            state.copy(
-                balance = releasedBalance,
-                calculation = calc,
-                actionBanner = "One-Tap Command: Close All executed. Active margin released.",
-                actionBannerIsError = false
-            )
+            refreshWalletBalance()
+            "Close All executed on $closedCount Bybit Mainnet position(s)."
+        }
+    }
+
+    private fun executeOneTapAction(
+        label: String,
+        action: suspend (List<com.cftx.terminal.data.api.BybitOpenPosition>) -> String
+    ) {
+        if (!bybitPrivateApiClient.hasCredentials()) {
+            _uiState.update {
+                it.copy(
+                    actionBanner = "Connect Bybit API keys in Settings",
+                    actionBannerIsError = true
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(actionBanner = "Executing $label on Bybit Mainnet…", actionBannerIsError = false)
+            }
+            when (val posRes = bybitPrivateApiClient.getOpenPositions()) {
+                is BybitApiResult.Success -> {
+                    if (posRes.data.isEmpty()) {
+                        _uiState.update {
+                            it.copy(
+                                actionBanner = "$label: No open Bybit Mainnet positions.",
+                                actionBannerIsError = false
+                            )
+                        }
+                    } else {
+                        val summary = action(posRes.data)
+                        _uiState.update {
+                            it.copy(actionBanner = summary, actionBannerIsError = false)
+                        }
+                    }
+                }
+                is BybitApiResult.MissingApiKeys -> {
+                    _uiState.update { it.copy(actionBanner = posRes.message, actionBannerIsError = true) }
+                }
+                is BybitApiResult.ApiError -> {
+                    _uiState.update {
+                        it.copy(actionBanner = "$label failed: ${posRes.message}", actionBannerIsError = true)
+                    }
+                }
+                is BybitApiResult.SafetyBlocked -> {
+                    _uiState.update { it.copy(actionBanner = posRes.reason, actionBannerIsError = true) }
+                }
+            }
         }
     }
 
@@ -370,10 +595,12 @@ class SignalsViewModel(
         leverage: Int,
         riskPercent: Double
     ): IsolatedFuturesCalculation {
+        val evalEquity = balance.totalEquityUsdt.takeIf { it > 0.0 } ?: 10_000.0
+        val evalAvail = balance.availableUsdt.takeIf { it > 0.0 } ?: evalEquity
         return RiskCalculations.evaluateIsolatedTrade(
             IsolatedFuturesInput(
-                equityUsdt = balance.totalEquityUsdt,
-                availableBalanceUsdt = balance.availableUsdt,
+                equityUsdt = evalEquity,
+                availableBalanceUsdt = evalAvail,
                 riskPercent = riskPercent,
                 entryPrice = signal.entryPrice,
                 stopLossPrice = signal.stopLossPrice,
@@ -388,14 +615,20 @@ class SignalsViewModel(
     class Factory(
         private val bybitPublicWebSocket: BybitPublicWebSocket,
         private val bybitMarketClient: BybitMarketClient,
-        private val strategyEngine: StrategyEngine
+        private val bybitPrivateApiClient: BybitPrivateApiClient,
+        private val strategyEngine: StrategyEngine,
+        private val tradeJournalDao: TradeJournalDao,
+        private val riskSettingsStore: RiskSettingsStore
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return SignalsViewModel(
                 bybitPublicWebSocket = bybitPublicWebSocket,
                 bybitMarketClient = bybitMarketClient,
-                strategyEngine = strategyEngine
+                bybitPrivateApiClient = bybitPrivateApiClient,
+                strategyEngine = strategyEngine,
+                tradeJournalDao = tradeJournalDao,
+                riskSettingsStore = riskSettingsStore
             ) as T
         }
     }

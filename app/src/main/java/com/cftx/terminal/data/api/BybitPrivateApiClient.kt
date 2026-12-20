@@ -1,0 +1,603 @@
+package com.cftx.terminal.data.api
+
+import com.cftx.terminal.BuildConfig
+import com.cftx.terminal.data.local.RiskSettings
+import com.cftx.terminal.data.local.SecureVault
+import com.cftx.terminal.domain.engine.IsolatedFuturesInput
+import com.cftx.terminal.domain.engine.RiskCalculations
+import com.cftx.terminal.domain.engine.TradeDirection
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+data class BybitCredentials(
+    val apiKey: String,
+    val apiSecret: String
+)
+
+fun interface CredentialsProvider {
+    fun getCredentials(): BybitCredentials?
+}
+
+class SecureVaultCredentialsProvider(
+    private val secureVault: SecureVault
+) : CredentialsProvider {
+    override fun getCredentials(): BybitCredentials? {
+        val key = secureVault.getBybitApiKey()?.trim()
+        val secret = secureVault.getBybitApiSecret()?.trim()
+        if (key.isNullOrEmpty() || secret.isNullOrEmpty()) return null
+        return BybitCredentials(apiKey = key, apiSecret = secret)
+    }
+}
+
+data class WalletBalanceSnapshot(
+    val totalEquityUsdt: Double,
+    val availableUsdt: Double,
+    val marginUsdt: Double,
+    val unrealizedPnlUsdt: Double
+)
+
+data class BybitOpenPosition(
+    val symbol: String,
+    val baseAsset: String,
+    val direction: String,
+    val sizeBase: Double,
+    val entryPrice: Double,
+    val leverage: Int,
+    val marginMode: String,
+    val marginUsdt: Double,
+    val liquidationPrice: Double,
+    val stopLossPrice: Double,
+    val takeProfitPrice: Double,
+    val unrealizedPnlUsdt: Double
+)
+
+sealed interface BybitApiResult<out T> {
+    data class Success<T>(val data: T) : BybitApiResult<T>
+    data class MissingApiKeys(
+        val message: String = "Connect Bybit API keys in Settings"
+    ) : BybitApiResult<Nothing>
+    data class SafetyBlocked(val reason: String) : BybitApiResult<Nothing>
+    data class ApiError(
+        val retCode: Int? = null,
+        val message: String
+    ) : BybitApiResult<Nothing>
+}
+
+/**
+ * Pure Bybit V5 HMAC-SHA256 signing utility.
+ * GET:  timestamp + apiKey + recvWindow + queryString
+ * POST: timestamp + apiKey + recvWindow + jsonBody
+ */
+object BybitV5Signer {
+
+    const val DEFAULT_RECV_WINDOW = "5000"
+
+    fun signGet(
+        timestampMs: String,
+        apiKey: String,
+        apiSecret: String,
+        queryString: String,
+        recvWindow: String = DEFAULT_RECV_WINDOW
+    ): String {
+        val preSign = "$timestampMs$apiKey$recvWindow$queryString"
+        return hmacSha256Hex(apiSecret, preSign)
+    }
+
+    fun signPost(
+        timestampMs: String,
+        apiKey: String,
+        apiSecret: String,
+        jsonBody: String,
+        recvWindow: String = DEFAULT_RECV_WINDOW
+    ): String {
+        val preSign = "$timestampMs$apiKey$recvWindow$jsonBody"
+        return hmacSha256Hex(apiSecret, preSign)
+    }
+
+    private fun hmacSha256Hex(secret: String, payload: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        return mac.doFinal(payload.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }
+}
+
+/**
+ * Authenticated Bybit V5 Mainnet Linear Perpetual client (https://api.bybit.com).
+ * Credentials are read strictly from SecureVault (never logged).
+ */
+class BybitPrivateApiClient(
+    private val credentialsProvider: CredentialsProvider,
+    private val riskSettingsProvider: () -> RiskSettings,
+    private val baseUrl: String = BuildConfig.BYBIT_MAINNET_BASE_URL,
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+) {
+    fun hasCredentials(): Boolean = credentialsProvider.getCredentials() != null
+
+    /**
+     * GET /v5/account/wallet-balance?accountType=UNIFIED
+     */
+    suspend fun getWalletBalance(): BybitApiResult<WalletBalanceSnapshot> = withContext(Dispatchers.IO) {
+        val creds = credentialsProvider.getCredentials()
+            ?: return@withContext BybitApiResult.MissingApiKeys()
+
+        val query = "accountType=UNIFIED"
+        val response = executeSignedGet("/v5/account/wallet-balance", query, creds)
+        when (response) {
+            is BybitApiResult.Success -> parseWalletBalance(response.data)
+            is BybitApiResult.ApiError -> response
+            is BybitApiResult.MissingApiKeys -> response
+            is BybitApiResult.SafetyBlocked -> response
+        }
+    }
+
+    /**
+     * GET /v5/position/list?category=linear&settleCoin=USDT
+     */
+    suspend fun getOpenPositions(): BybitApiResult<List<BybitOpenPosition>> = withContext(Dispatchers.IO) {
+        val creds = credentialsProvider.getCredentials()
+            ?: return@withContext BybitApiResult.MissingApiKeys()
+
+        val query = "category=linear&settleCoin=USDT"
+        val response = executeSignedGet("/v5/position/list", query, creds)
+        when (response) {
+            is BybitApiResult.Success -> parseOpenPositions(response.data)
+            is BybitApiResult.ApiError -> response
+            is BybitApiResult.MissingApiKeys -> response
+            is BybitApiResult.SafetyBlocked -> response
+        }
+    }
+
+    /**
+     * Forces Isolated margin mode (tradeMode = 1) and selected leverage prior to opening an order.
+     * POST /v5/position/switch-isolated + POST /v5/position/set-leverage
+     */
+    suspend fun enforceIsolatedAndLeverage(
+        symbol: String,
+        leverage: Int
+    ): BybitApiResult<Unit> = withContext(Dispatchers.IO) {
+        val creds = credentialsProvider.getCredentials()
+            ?: return@withContext BybitApiResult.MissingApiKeys()
+
+        val levStr = leverage.coerceIn(1, 50).toString()
+
+        val switchBody = JSONObject().apply {
+            put("category", "linear")
+            put("symbol", symbol)
+            put("tradeMode", 1) // 1 = Isolated margin
+            put("buyLeverage", levStr)
+            put("sellLeverage", levStr)
+        }.toString()
+
+        val switchRes = executeSignedPost(
+            path = "/v5/position/switch-isolated",
+            jsonBody = switchBody,
+            creds = creds,
+            acceptedRetCodes = setOf(0, RET_CODE_MARGIN_MODE_NOT_MODIFIED)
+        )
+        if (switchRes !is BybitApiResult.Success) {
+            return@withContext when (switchRes) {
+                is BybitApiResult.ApiError -> switchRes
+                is BybitApiResult.MissingApiKeys -> switchRes
+                is BybitApiResult.SafetyBlocked -> switchRes
+                is BybitApiResult.Success -> BybitApiResult.Success(Unit)
+            }
+        }
+
+        val levBody = JSONObject().apply {
+            put("category", "linear")
+            put("symbol", symbol)
+            put("buyLeverage", levStr)
+            put("sellLeverage", levStr)
+        }.toString()
+
+        val levRes = executeSignedPost(
+            path = "/v5/position/set-leverage",
+            jsonBody = levBody,
+            creds = creds,
+            acceptedRetCodes = setOf(0, RET_CODE_LEVERAGE_NOT_MODIFIED)
+        )
+        when (levRes) {
+            is BybitApiResult.Success -> BybitApiResult.Success(Unit)
+            is BybitApiResult.ApiError -> levRes
+            is BybitApiResult.MissingApiKeys -> levRes
+            is BybitApiResult.SafetyBlocked -> levRes
+        }
+    }
+
+    /**
+     * Opens a new Isolated linear perpetual position with mandatory Stop-Loss & Take-Profit.
+     * Enforces RiskSettingsStore liquidation/SL guards BEFORE any network request.
+     */
+    suspend fun openIsolatedPosition(
+        symbol: String,
+        direction: TradeDirection,
+        leverage: Int,
+        qtyBase: Double,
+        entryPrice: Double,
+        stopLossPrice: Double?,
+        takeProfitPrice: Double,
+        equityUsdt: Double,
+        availableBalanceUsdt: Double,
+        riskPercent: Double
+    ): BybitApiResult<String> = withContext(Dispatchers.IO) {
+        val creds = credentialsProvider.getCredentials()
+            ?: return@withContext BybitApiResult.MissingApiKeys()
+
+        val safetyError = validateOrderSafety(
+            direction = direction,
+            leverage = leverage,
+            qtyBase = qtyBase,
+            entryPrice = entryPrice,
+            stopLossPrice = stopLossPrice,
+            takeProfitPrice = takeProfitPrice,
+            equityUsdt = equityUsdt,
+            availableBalanceUsdt = availableBalanceUsdt,
+            riskPercent = riskPercent,
+            riskSettings = riskSettingsProvider()
+        )
+        if (safetyError != null) {
+            return@withContext BybitApiResult.SafetyBlocked(safetyError)
+        }
+
+        val slPrice = stopLossPrice!!
+        val setupResult = enforceIsolatedAndLeverage(symbol, leverage)
+        if (setupResult !is BybitApiResult.Success) {
+            return@withContext when (setupResult) {
+                is BybitApiResult.ApiError -> setupResult
+                is BybitApiResult.MissingApiKeys -> setupResult
+                is BybitApiResult.SafetyBlocked -> setupResult
+                is BybitApiResult.Success -> BybitApiResult.ApiError(message = "Unexpected state")
+            }
+        }
+
+        val side = if (direction == TradeDirection.LONG) "Buy" else "Sell"
+        val orderBody = JSONObject().apply {
+            put("category", "linear")
+            put("symbol", symbol)
+            put("side", side)
+            put("orderType", "Market")
+            put("qty", formatOrderQty(symbol, qtyBase))
+            put("timeInForce", "IOC")
+            put("stopLoss", formatOrderPrice(slPrice))
+            put("takeProfit", formatOrderPrice(takeProfitPrice))
+            put("tpslMode", "Full")
+            put("positionIdx", 0)
+        }.toString()
+
+        when (val res = executeSignedPost("/v5/order/create", orderBody, creds)) {
+            is BybitApiResult.Success -> {
+                val orderId = res.data.optJSONObject("result")?.optString("orderId", "").orEmpty()
+                BybitApiResult.Success(orderId.ifBlank { "SUBMITTED" })
+            }
+            is BybitApiResult.ApiError -> res
+            is BybitApiResult.MissingApiKeys -> res
+            is BybitApiResult.SafetyBlocked -> res
+        }
+    }
+
+    /**
+     * Reduce-only market close for partial close (25% / 50% / 75%) or full close (100%).
+     * POST /v5/order/create with reduceOnly = true.
+     */
+    suspend fun closePositionMarket(
+        symbol: String,
+        currentDirection: String,
+        qtyBase: Double
+    ): BybitApiResult<String> = withContext(Dispatchers.IO) {
+        val creds = credentialsProvider.getCredentials()
+            ?: return@withContext BybitApiResult.MissingApiKeys()
+
+        if (qtyBase <= 0.0) {
+            return@withContext BybitApiResult.ApiError(message = "Close quantity must be positive.")
+        }
+
+        val closeSide = if (currentDirection.equals("LONG", ignoreCase = true)) "Sell" else "Buy"
+        val body = JSONObject().apply {
+            put("category", "linear")
+            put("symbol", symbol)
+            put("side", closeSide)
+            put("orderType", "Market")
+            put("qty", formatOrderQty(symbol, qtyBase))
+            put("timeInForce", "IOC")
+            put("reduceOnly", true)
+            put("closeOnTrigger", true)
+            put("positionIdx", 0)
+        }.toString()
+
+        when (val res = executeSignedPost("/v5/order/create", body, creds)) {
+            is BybitApiResult.Success -> {
+                val orderId = res.data.optJSONObject("result")?.optString("orderId", "").orEmpty()
+                BybitApiResult.Success(orderId.ifBlank { "CLOSED" })
+            }
+            is BybitApiResult.ApiError -> res
+            is BybitApiResult.MissingApiKeys -> res
+            is BybitApiResult.SafetyBlocked -> res
+        }
+    }
+
+    /**
+     * Updates Stop-Loss and/or Take-Profit on an open linear position (SL -> Breakeven, Edit SL/TP).
+     * POST /v5/position/trading-stop
+     */
+    suspend fun setTradingStop(
+        symbol: String,
+        stopLossPrice: Double? = null,
+        takeProfitPrice: Double? = null
+    ): BybitApiResult<Unit> = withContext(Dispatchers.IO) {
+        val creds = credentialsProvider.getCredentials()
+            ?: return@withContext BybitApiResult.MissingApiKeys()
+
+        if (stopLossPrice == null && takeProfitPrice == null) {
+            return@withContext BybitApiResult.ApiError(message = "Specify Stop-Loss or Take-Profit price.")
+        }
+
+        val body = JSONObject().apply {
+            put("category", "linear")
+            put("symbol", symbol)
+            put("tpslMode", "Full")
+            put("positionIdx", 0)
+            stopLossPrice?.let { put("stopLoss", formatOrderPrice(it)) }
+            takeProfitPrice?.let { put("takeProfit", formatOrderPrice(it)) }
+        }.toString()
+
+        when (
+            val res = executeSignedPost(
+                path = "/v5/position/trading-stop",
+                jsonBody = body,
+                creds = creds,
+                acceptedRetCodes = setOf(0, RET_CODE_TRADING_STOP_NOT_MODIFIED)
+            )
+        ) {
+            is BybitApiResult.Success -> BybitApiResult.Success(Unit)
+            is BybitApiResult.ApiError -> res
+            is BybitApiResult.MissingApiKeys -> res
+            is BybitApiResult.SafetyBlocked -> res
+        }
+    }
+
+    private fun executeSignedGet(
+        path: String,
+        queryString: String,
+        creds: BybitCredentials
+    ): BybitApiResult<JSONObject> {
+        val timestamp = System.currentTimeMillis().toString()
+        val signature = BybitV5Signer.signGet(
+            timestampMs = timestamp,
+            apiKey = creds.apiKey,
+            apiSecret = creds.apiSecret,
+            queryString = queryString
+        )
+
+        val url = if (queryString.isNotBlank()) "$baseUrl$path?$queryString" else "$baseUrl$path"
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .header("X-BAPI-API-KEY", creds.apiKey)
+            .header("X-BAPI-TIMESTAMP", timestamp)
+            .header("X-BAPI-RECV-WINDOW", BybitV5Signer.DEFAULT_RECV_WINDOW)
+            .header("X-BAPI-SIGN", signature)
+            .build()
+
+        return executeRequest(request, acceptedRetCodes = setOf(0))
+    }
+
+    private fun executeSignedPost(
+        path: String,
+        jsonBody: String,
+        creds: BybitCredentials,
+        acceptedRetCodes: Set<Int> = setOf(0)
+    ): BybitApiResult<JSONObject> {
+        val timestamp = System.currentTimeMillis().toString()
+        val signature = BybitV5Signer.signPost(
+            timestampMs = timestamp,
+            apiKey = creds.apiKey,
+            apiSecret = creds.apiSecret,
+            jsonBody = jsonBody
+        )
+
+        val request = Request.Builder()
+            .url("$baseUrl$path")
+            .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+            .header("X-BAPI-API-KEY", creds.apiKey)
+            .header("X-BAPI-TIMESTAMP", timestamp)
+            .header("X-BAPI-RECV-WINDOW", BybitV5Signer.DEFAULT_RECV_WINDOW)
+            .header("X-BAPI-SIGN", signature)
+            .build()
+
+        return executeRequest(request, acceptedRetCodes)
+    }
+
+    private fun executeRequest(
+        request: Request,
+        acceptedRetCodes: Set<Int>
+    ): BybitApiResult<JSONObject> {
+        return runCatching {
+            httpClient.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return BybitApiResult.ApiError(
+                        retCode = response.code,
+                        message = "Bybit HTTP ${response.code}"
+                    )
+                }
+                val json = JSONObject(rawBody)
+                val retCode = json.optInt("retCode", -1)
+                if (retCode !in acceptedRetCodes) {
+                    val retMsg = json.optString("retMsg", "Bybit request rejected").ifBlank { "Bybit error $retCode" }
+                    return BybitApiResult.ApiError(retCode = retCode, message = "$retMsg (code $retCode)")
+                }
+                BybitApiResult.Success(json)
+            }
+        }.getOrElse { ex ->
+            BybitApiResult.ApiError(message = ex.message ?: "Network error contacting Bybit Mainnet")
+        }
+    }
+
+    companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private const val RET_CODE_MARGIN_MODE_NOT_MODIFIED = 110026
+        private const val RET_CODE_LEVERAGE_NOT_MODIFIED = 110043
+        private const val RET_CODE_TRADING_STOP_NOT_MODIFIED = 34040
+
+        /**
+         * Mandatory pre-trade safety validation enforcing RiskSettingsStore + RiskCalculations.
+         * Returns null when safe to execute, or a human-readable block reason.
+         */
+        fun validateOrderSafety(
+            direction: TradeDirection,
+            leverage: Int,
+            qtyBase: Double,
+            entryPrice: Double,
+            stopLossPrice: Double?,
+            takeProfitPrice: Double,
+            equityUsdt: Double,
+            availableBalanceUsdt: Double,
+            riskPercent: Double,
+            riskSettings: RiskSettings
+        ): String? {
+            if (qtyBase <= 0.0 || entryPrice <= 0.0) {
+                return "Order blocked: invalid position size or entry price."
+            }
+            if (leverage > riskSettings.maxLeverage) {
+                return "Order blocked: ${leverage}X exceeds Max Leverage limit (${riskSettings.maxLeverage}X in Settings)."
+            }
+            if (!RiskCalculations.isStopLossValid(entryPrice, stopLossPrice, direction)) {
+                return "Order blocked: mandatory Stop-Loss is missing or invalid."
+            }
+
+            val eval = RiskCalculations.evaluateIsolatedTrade(
+                IsolatedFuturesInput(
+                    equityUsdt = equityUsdt,
+                    availableBalanceUsdt = availableBalanceUsdt,
+                    riskPercent = riskPercent,
+                    entryPrice = entryPrice,
+                    stopLossPrice = stopLossPrice,
+                    takeProfitPrice = takeProfitPrice,
+                    leverage = leverage,
+                    direction = direction
+                )
+            )
+            if (riskSettings.blockUnsafeLiquidation && !eval.isLiquidationSafe) {
+                return "Order blocked: liquidation price ($${"%.2f".format(Locale.US, eval.liquidationPrice)}) is closer than Stop-Loss."
+            }
+            return null
+        }
+
+        internal fun parseWalletBalance(json: JSONObject): BybitApiResult<WalletBalanceSnapshot> {
+            return runCatching {
+                val list = json.optJSONObject("result")?.optJSONArray("list")
+                val account = list?.optJSONObject(0)
+                    ?: return BybitApiResult.ApiError(message = "Empty Bybit UNIFIED wallet response.")
+
+                val totalEquity = account.optString("totalEquity").toDoubleOrNull() ?: 0.0
+                val totalAvail = account.optString("totalAvailableBalance").toDoubleOrNull()
+                    ?: findUsdtAvailable(account)
+                val totalMargin = account.optString("totalInitialMargin").toDoubleOrNull()
+                    ?: (totalEquity - totalAvail).coerceAtLeast(0.0)
+                val perpUpl = account.optString("totalPerpUPL").toDoubleOrNull() ?: 0.0
+
+                BybitApiResult.Success(
+                    WalletBalanceSnapshot(
+                        totalEquityUsdt = totalEquity,
+                        availableUsdt = totalAvail,
+                        marginUsdt = totalMargin,
+                        unrealizedPnlUsdt = perpUpl
+                    )
+                )
+            }.getOrElse { ex ->
+                BybitApiResult.ApiError(message = "Failed to parse wallet balance: ${ex.message}")
+            }
+        }
+
+        private fun findUsdtAvailable(account: JSONObject): Double {
+            val coins = account.optJSONArray("coin") ?: return 0.0
+            for (i in 0 until coins.length()) {
+                val c = coins.optJSONObject(i) ?: continue
+                if (c.optString("coin").equals("USDT", ignoreCase = true)) {
+                    return c.optString("availableToWithdraw").toDoubleOrNull()
+                        ?: c.optString("walletBalance").toDoubleOrNull()
+                        ?: 0.0
+                }
+            }
+            return 0.0
+        }
+
+        internal fun parseOpenPositions(json: JSONObject): BybitApiResult<List<BybitOpenPosition>> {
+            return runCatching {
+                val list = json.optJSONObject("result")?.optJSONArray("list")
+                    ?: return BybitApiResult.Success(emptyList())
+
+                val result = mutableListOf<BybitOpenPosition>()
+                for (i in 0 until list.length()) {
+                    val o = list.optJSONObject(i) ?: continue
+                    val size = o.optString("size").toDoubleOrNull() ?: 0.0
+                    if (size <= 0.0) continue
+
+                    val symbol = o.optString("symbol")
+                    val rawSide = o.optString("side")
+                    val direction = if (rawSide.equals("Sell", ignoreCase = true)) "SHORT" else "LONG"
+                    val entryPrice = o.optString("avgPrice").toDoubleOrNull() ?: 0.0
+                    val leverage = o.optString("leverage").toDoubleOrNull()?.toInt() ?: 1
+                    val tradeMode = o.optInt("tradeMode", 1)
+                    val marginMode = if (tradeMode == 1) "Isolated" else "Cross"
+                    val marginUsdt = o.optString("positionIM").toDoubleOrNull()
+                        ?: if (leverage > 0) (size * entryPrice) / leverage else 0.0
+                    val liqPrice = o.optString("liqPrice").toDoubleOrNull() ?: 0.0
+                    val slPrice = o.optString("stopLoss").toDoubleOrNull() ?: 0.0
+                    val tpPrice = o.optString("takeProfit").toDoubleOrNull() ?: 0.0
+                    val upl = o.optString("unrealisedPnl").toDoubleOrNull() ?: 0.0
+
+                    result.add(
+                        BybitOpenPosition(
+                            symbol = symbol,
+                            baseAsset = symbol.removeSuffix("USDT"),
+                            direction = direction,
+                            sizeBase = size,
+                            entryPrice = entryPrice,
+                            leverage = leverage,
+                            marginMode = marginMode,
+                            marginUsdt = marginUsdt,
+                            liquidationPrice = liqPrice,
+                            stopLossPrice = slPrice,
+                            takeProfitPrice = tpPrice,
+                            unrealizedPnlUsdt = upl
+                        )
+                    )
+                }
+                BybitApiResult.Success(result)
+            }.getOrElse { ex ->
+                BybitApiResult.ApiError(message = "Failed to parse open positions: ${ex.message}")
+            }
+        }
+
+        internal fun formatOrderQty(symbol: String, qty: Double): String {
+            return when {
+                symbol.startsWith("BTC", ignoreCase = true) -> String.format(Locale.US, "%.3f", qty.coerceAtLeast(0.001))
+                symbol.startsWith("ETH", ignoreCase = true) -> String.format(Locale.US, "%.2f", qty.coerceAtLeast(0.01))
+                else -> String.format(Locale.US, "%.1f", qty.coerceAtLeast(0.1))
+            }
+        }
+
+        internal fun formatOrderPrice(price: Double): String {
+            return if (price >= 100.0) {
+                String.format(Locale.US, "%.2f", price)
+            } else {
+                String.format(Locale.US, "%.3f", price)
+            }
+        }
+    }
+}

@@ -90,6 +90,7 @@ private fun CftxRootNav(app: CftxApplication) {
                     secureVault = app.secureVault,
                     riskSettingsStore = app.riskSettingsStore,
                     bybitApiClient = app.bybitApiClient,
+                    bybitPrivateApiClient = app.bybitPrivateApiClient,
                     bybitMarketClient = app.bybitMarketClient,
                     bybitPublicWebSocket = app.bybitPublicWebSocket,
                     strategyEngine = app.strategyEngine,

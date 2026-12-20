@@ -72,7 +72,10 @@ fun MainTerminalScreen(
                         factory = SignalsViewModel.Factory(
                             bybitPublicWebSocket = viewModel.bybitPublicWebSocket,
                             bybitMarketClient = viewModel.bybitMarketClient,
-                            strategyEngine = viewModel.strategyEngine
+                            bybitPrivateApiClient = viewModel.bybitPrivateApiClient,
+                            strategyEngine = viewModel.strategyEngine,
+                            tradeJournalDao = viewModel.tradeJournalDao,
+                            riskSettingsStore = viewModel.riskSettingsStore
                         )
                     )
                     SignalsScreen(viewModel = signalsViewModel)
@@ -82,6 +85,7 @@ fun MainTerminalScreen(
                         factory = PositionsViewModel.Factory(
                             bybitPublicWebSocket = viewModel.bybitPublicWebSocket,
                             bybitMarketClient = viewModel.bybitMarketClient,
+                            bybitPrivateApiClient = viewModel.bybitPrivateApiClient,
                             tradeJournalDao = viewModel.tradeJournalDao
                         )
                     )
