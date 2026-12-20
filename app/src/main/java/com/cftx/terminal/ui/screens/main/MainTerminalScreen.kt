@@ -33,6 +33,7 @@ fun MainTerminalScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val marketStreamState by viewModel.marketStreamState.collectAsStateWithLifecycle()
 
     val hasUpdateDot = updateState is UpdateState.UpdateAvailable ||
         updateState is UpdateState.ReadyToInstall
@@ -42,7 +43,9 @@ fun MainTerminalScreen(
         topBar = {
             TerminalTopBar(
                 hasNotificationDot = hasUpdateDot,
-                onNotificationClick = { viewModel.openNotificationsDialog() }
+                onNotificationClick = { viewModel.openNotificationsDialog() },
+                wsStatus = marketStreamState.status,
+                latencyMs = marketStreamState.latencyMs
             )
         },
         bottomBar = {
@@ -60,7 +63,13 @@ fun MainTerminalScreen(
         ) {
             when (uiState.selectedTab) {
                 TerminalTab.SIGNALS -> {
-                    val signalsViewModel: SignalsViewModel = viewModel()
+                    val signalsViewModel: SignalsViewModel = viewModel(
+                        factory = SignalsViewModel.Factory(
+                            bybitPublicWebSocket = viewModel.bybitPublicWebSocket,
+                            bybitMarketClient = viewModel.bybitMarketClient,
+                            strategyEngine = viewModel.strategyEngine
+                        )
+                    )
                     SignalsScreen(viewModel = signalsViewModel)
                 }
                 TerminalTab.POSITIONS -> PositionsPlaceholderScreen()

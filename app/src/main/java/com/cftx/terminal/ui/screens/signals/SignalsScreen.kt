@@ -28,11 +28,14 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCut
+import androidx.compose.material.icons.outlined.Radar
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Shuffle
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
@@ -56,9 +59,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.cftx.terminal.data.api.BybitPublicWebSocket
+import com.cftx.terminal.data.api.LiveTicker
+import com.cftx.terminal.data.api.WsConnectionStatus
 import com.cftx.terminal.domain.engine.IsolatedFuturesCalculation
 import com.cftx.terminal.domain.engine.LiquidationSafety
+import com.cftx.terminal.domain.engine.PairScanResult
 import com.cftx.terminal.domain.engine.TradeDirection
+import com.cftx.terminal.domain.engine.TrendBias
 import com.cftx.terminal.ui.theme.CftxColors
 import java.text.DecimalFormat
 import java.text.DecimalFormatSymbols
@@ -86,29 +94,84 @@ fun SignalsScreen(
         // 1. Top Total Equity Balance Card (no Reset button)
         BalanceOverviewCard(balance = uiState.balance)
 
-        // 2. Section Heading matching signals_sniper.jpg
-        Text(
-            text = "“Sniper” Single-Focus View",
-            color = CftxColors.TextPrimary,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 0.2.sp
-        )
+        // 2. Section Heading + Live Scan Refresh Trigger
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "“Sniper” Single-Focus View",
+                color = CftxColors.TextPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.2.sp
+            )
 
-        // 3. Sniper Signal & Isolated Risk Card
-        SniperSignalCard(
-            signal = uiState.activeSignal,
-            remainingSeconds = uiState.remainingSeconds,
-            leverage = uiState.leverage,
-            riskPercent = uiState.riskPercent,
-            calculation = uiState.calculation,
-            onLeverageChange = viewModel::onLeverageChanged,
-            onCycleRiskPercent = viewModel::cycleRiskPercent,
-            onReject = viewModel::rejectCurrentSignal,
-            onConfirm = viewModel::confirmCurrentSignal
-        )
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(CftxColors.Card)
+                    .border(1.dp, CftxColors.Border, RoundedCornerShape(8.dp))
+                    .clickable(enabled = !uiState.isScanning) { viewModel.rescanNow() }
+                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (uiState.isScanning) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.6.dp,
+                        color = CftxColors.AccentPurple
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Outlined.Refresh,
+                        contentDescription = "Rescan Now",
+                        tint = CftxColors.AccentPurpleBright,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = if (uiState.isScanning) "SCANNING" else "RESCAN",
+                    color = CftxColors.TextPrimary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.5.sp
+                )
+            }
+        }
 
-        // Interactive status feedback banner when user clicks Confirm / Reject / One-Tap
+        // 3. Either Active Strategy Signal Card OR Live Mainnet Scanning Telemetry Card
+        val activeSignal = uiState.activeSignal
+        val calculation = uiState.calculation
+        if (activeSignal != null && calculation != null) {
+            val livePrice = uiState.liveTickers[activeSignal.symbol]?.lastPrice
+            SniperSignalCard(
+                signal = activeSignal,
+                livePrice = livePrice,
+                remainingSeconds = uiState.remainingSeconds,
+                leverage = uiState.leverage,
+                riskPercent = uiState.riskPercent,
+                calculation = calculation,
+                onLeverageChange = viewModel::onLeverageChanged,
+                onCycleRiskPercent = viewModel::cycleRiskPercent,
+                onReject = viewModel::rejectCurrentSignal,
+                onConfirm = viewModel::confirmCurrentSignal
+            )
+        } else {
+            ScanningMainnetCard(
+                isScanning = uiState.isScanning,
+                wsStatus = uiState.wsStatus,
+                latencyMs = uiState.latencyMs,
+                liveTickers = uiState.liveTickers,
+                scanResults = uiState.scanResults,
+                lastScanError = uiState.lastScanError,
+                onRescanNow = viewModel::rescanNow
+            )
+        }
+
+        // Interactive status feedback banner
         if (uiState.actionBanner != null) {
             val accent = if (uiState.actionBannerIsError) CftxColors.ShortRed else CftxColors.LongGreen
             Box(
@@ -137,6 +200,265 @@ fun SignalsScreen(
         )
 
         Spacer(modifier = Modifier.height(4.dp))
+    }
+}
+
+@Composable
+private fun ScanningMainnetCard(
+    isScanning: Boolean,
+    wsStatus: WsConnectionStatus,
+    latencyMs: Long?,
+    liveTickers: Map<String, LiveTicker>,
+    scanResults: List<PairScanResult>,
+    lastScanError: String?,
+    onRescanNow: () -> Unit
+) {
+    val scanBySymbol = scanResults.associateBy { it.symbol }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(CftxColors.Card)
+            .border(
+                width = 1.2.dp,
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        CftxColors.AccentPurple.copy(alpha = 0.65f),
+                        CftxColors.Border
+                    )
+                ),
+                shape = RoundedCornerShape(18.dp)
+            )
+            .padding(16.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(CftxColors.AccentPurple.copy(alpha = 0.16f))
+                        .border(1.dp, CftxColors.AccentPurple.copy(alpha = 0.5f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isScanning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = CftxColors.AccentPurpleBright
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.Radar,
+                            contentDescription = null,
+                            tint = CftxColors.AccentPurpleBright,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column {
+                    Text(
+                        text = "Scanning Bybit Mainnet (1h / 4h)...",
+                        color = CftxColors.TextPrimary,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    val feedSummary = when (wsStatus) {
+                        WsConnectionStatus.CONNECTED ->
+                            "Trend + Pullback v1.0 • Live WS ${latencyMs?.let { "${it}ms" } ?: ""}".trim()
+                        WsConnectionStatus.CONNECTING ->
+                            "Connecting to Bybit Linear Public WebSocket…"
+                        WsConnectionStatus.DISCONNECTED ->
+                            "WebSocket reconnecting (exponential backoff)…"
+                    }
+                    Text(
+                        text = feedSummary,
+                        color = CftxColors.TextSecondary,
+                        fontSize = 11.5.sp
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+        HorizontalDivider(thickness = 1.dp, color = CftxColors.Border)
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // Live BTCUSDT / ETHUSDT / SOLUSDT Rows
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            BybitPublicWebSocket.DEFAULT_SYMBOLS.forEach { symbol ->
+                val ticker = liveTickers[symbol]
+                val scan = scanBySymbol[symbol]
+                LiveMarketPairRow(
+                    symbol = symbol,
+                    ticker = ticker,
+                    scanResult = scan
+                )
+            }
+        }
+
+        if (lastScanError != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = "Kline fetch error: $lastScanError",
+                color = CftxColors.ShortRed,
+                fontSize = 11.5.sp
+            )
+        } else {
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = "Strict filter active: 4h EMA(200) + ADX(14) > 20, 1h EMA(50) pullback, RSI(14) cooldown, R:R ≥ 1:2.0 & safe isolated liquidation.",
+                color = CftxColors.TextMuted,
+                fontSize = 11.sp,
+                lineHeight = 16.sp
+            )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Button(
+            onClick = onRescanNow,
+            enabled = !isScanning,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp),
+            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = CftxColors.AccentPurple,
+                disabledContainerColor = CftxColors.InputSurface
+            )
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Refresh,
+                contentDescription = null,
+                tint = CftxColors.TextPrimary,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = if (isScanning) "SCANNING BYBIT MAINNET..." else "RESCAN NOW",
+                color = CftxColors.TextPrimary,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 0.8.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun LiveMarketPairRow(
+    symbol: String,
+    ticker: LiveTicker?,
+    scanResult: PairScanResult?
+) {
+    val baseAsset = symbol.removeSuffix("USDT")
+    val displayPrice = ticker?.lastPrice ?: scanResult?.lastClose1h
+    val trend = scanResult?.trend4h ?: TrendBias.NEUTRAL
+
+    val (trendLabel, trendFg, trendBg) = when (trend) {
+        TrendBias.BULLISH -> Triple("4H BULLISH", CftxColors.LongGreen, CftxColors.LongGreenSurface)
+        TrendBias.BEARISH -> Triple("4H BEARISH", CftxColors.ShortRed, CftxColors.ShortRedSurface)
+        TrendBias.NEUTRAL -> Triple("4H NEUTRAL", CftxColors.TextSecondary, CftxColors.InputSurface)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(CftxColors.InputSurface)
+            .border(1.dp, CftxColors.BorderSubtle, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CoinIconBadge(baseAsset = baseAsset)
+                Spacer(modifier = Modifier.width(9.dp))
+                Column {
+                    Text(
+                        text = symbol,
+                        color = CftxColors.TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    if (ticker != null) {
+                        val pcnt = ticker.price24hPcnt * 100.0
+                        val pcntSign = if (pcnt >= 0.0) "+" else ""
+                        Text(
+                            text = "24h: $pcntSign${"%.2f".format(Locale.US, pcnt)}%",
+                            color = if (pcnt >= 0.0) CftxColors.LongGreen else CftxColors.ShortRed,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    } else {
+                        Text(
+                            text = "Awaiting live ticker…",
+                            color = CftxColors.TextMuted,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+            }
+
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    text = displayPrice?.let { "$${formatPrice(it)}" } ?: "--",
+                    color = CftxColors.TextPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(trendBg)
+                        .border(1.dp, trendFg.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = trendLabel,
+                        color = trendFg,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.5.sp
+                    )
+                }
+            }
+        }
+
+        if (scanResult != null) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "ADX(4h): ${"%.1f".format(Locale.US, scanResult.adx4h)}  •  RSI(1h): ${"%.1f".format(Locale.US, scanResult.rsi14_1h)}",
+                    color = CftxColors.TextSecondary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = scanResult.statusNote,
+                    color = CftxColors.TextMuted,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 8.dp)
+                )
+            }
+        }
     }
 }
 
@@ -253,6 +575,7 @@ private fun BalanceSubMetric(
 @Composable
 private fun SniperSignalCard(
     signal: SniperSignal,
+    livePrice: Double?,
     remainingSeconds: Int,
     leverage: Int,
     riskPercent: Double,
@@ -291,13 +614,23 @@ private fun SniperSignalCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 CoinIconBadge(baseAsset = signal.baseAsset)
                 Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = signal.symbol,
-                    color = CftxColors.TextPrimary,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 0.4.sp
-                )
+                Column {
+                    Text(
+                        text = signal.symbol,
+                        color = CftxColors.TextPrimary,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.4.sp
+                    )
+                    if (livePrice != null) {
+                        Text(
+                            text = "Live: $${formatPrice(livePrice)}",
+                            color = CftxColors.LongGreen,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
             }
 
             Row(
@@ -338,7 +671,6 @@ private fun SniperSignalCard(
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        // Strategy + Live Expiration Countdown
         val timerColor = if (remainingSeconds <= 60) CftxColors.LiqOrange else CftxColors.TextSecondary
         Text(
             text = "${signal.strategyName}  •  Expires: ${formatCountdown(remainingSeconds)}",
@@ -356,7 +688,6 @@ private fun SniperSignalCard(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Top
         ) {
-            // ENTRY
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "ENTRY",
@@ -384,7 +715,6 @@ private fun SniperSignalCard(
                 color = CftxColors.Border
             )
 
-            // STOP-LOSS
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "STOP-LOSS",
@@ -422,7 +752,6 @@ private fun SniperSignalCard(
                 color = CftxColors.Border
             )
 
-            // TAKE-PROFIT
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "TAKE-PROFIT",
@@ -458,7 +787,6 @@ private fun SniperSignalCard(
                 color = CftxColors.Border
             )
 
-            // RISK / REWARD (Violet Bordered Box)
             Column(
                 modifier = Modifier.weight(0.92f),
                 horizontalAlignment = Alignment.CenterHorizontally
@@ -496,7 +824,38 @@ private fun SniperSignalCard(
             }
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Multi-TP ladder summary (TP1 1:1.5 | TP2 1:2.5 | TP3 1:4.0)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(CftxColors.InputSurface)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "TP1 (1:1.5): ${formatPrice(signal.tp1Price)}",
+                color = CftxColors.LongGreen,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "TP2 (1:2.5): ${formatPrice(signal.tp2Price)}",
+                color = CftxColors.LongGreen,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "TP3 (1:4): ${formatPrice(signal.tp3Price)}",
+                color = CftxColors.AccentPurpleBright,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
 
         // Visual Horizontal Bar: Stop-Loss (Red) — Entry Marker — Take-Profit (Green)
         val entryRatio = computeEntryMarkerFraction(
@@ -592,7 +951,6 @@ private fun SniperSignalCard(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Top
         ) {
-            // RISK PER TRADE (tappable to cycle 0.5% / 1.0% / 1.5% / 2.0%)
             Column(
                 modifier = Modifier
                     .weight(0.88f)
@@ -632,7 +990,6 @@ private fun SniperSignalCard(
                 color = CftxColors.Border
             )
 
-            // EST. POSITION (quantity + nominal + required isolated margin)
             Column(modifier = Modifier.weight(1.08f)) {
                 Text(
                     text = "EST. POSITION",
@@ -676,7 +1033,6 @@ private fun SniperSignalCard(
                 color = CftxColors.Border
             )
 
-            // LIQUIDATION PRICE + SAFE / UNSAFE Badge
             Column(modifier = Modifier.weight(1.18f)) {
                 Text(
                     text = "LIQUIDATION PRICE",
@@ -815,7 +1171,6 @@ private fun PriceRangeVisualizer(
             val topY = (size.height - trackHeight) / 2f
             val entryX = size.width * clamped
 
-            // Base dark track
             drawRoundRect(
                 color = CftxColors.InputSurface,
                 topLeft = Offset(0f, topY),
@@ -823,7 +1178,6 @@ private fun PriceRangeVisualizer(
                 cornerRadius = CornerRadius(trackHeight, trackHeight)
             )
 
-            // Left Stop-Loss red gradient segment up to Entry
             drawRoundRect(
                 brush = Brush.horizontalGradient(
                     colors = listOf(
@@ -838,7 +1192,6 @@ private fun PriceRangeVisualizer(
                 cornerRadius = CornerRadius(trackHeight, trackHeight)
             )
 
-            // Right Take-Profit green gradient segment from Entry to right edge
             drawRoundRect(
                 brush = Brush.horizontalGradient(
                     colors = listOf(
@@ -853,7 +1206,6 @@ private fun PriceRangeVisualizer(
                 cornerRadius = CornerRadius(trackHeight, trackHeight)
             )
 
-            // Crisp white Entry marker vertical bar
             drawLine(
                 color = CftxColors.TextPrimary,
                 start = Offset(entryX, 0f),

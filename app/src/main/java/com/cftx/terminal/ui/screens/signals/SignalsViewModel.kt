@@ -1,16 +1,30 @@
 package com.cftx.terminal.ui.screens.signals
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.cftx.terminal.data.api.BybitMarketClient
+import com.cftx.terminal.data.api.BybitPublicWebSocket
+import com.cftx.terminal.data.api.Candle
+import com.cftx.terminal.data.api.KlineInterval
+import com.cftx.terminal.data.api.LiveTicker
+import com.cftx.terminal.data.api.WsConnectionStatus
 import com.cftx.terminal.domain.engine.IsolatedFuturesCalculation
 import com.cftx.terminal.domain.engine.IsolatedFuturesInput
+import com.cftx.terminal.domain.engine.PairScanResult
 import com.cftx.terminal.domain.engine.RiskCalculations
+import com.cftx.terminal.domain.engine.StrategyEngine
+import com.cftx.terminal.domain.engine.StrategySignal
 import com.cftx.terminal.domain.engine.TradeDirection
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class AccountBalanceSummary(
@@ -31,90 +45,73 @@ data class SniperSignal(
     val entryPrice: Double,
     val stopLossPrice: Double?,
     val takeProfitPrice: Double,
+    val tp1Price: Double,
+    val tp2Price: Double,
+    val tp3Price: Double,
     val expiresInSeconds: Int,
     val maintenanceMarginRate: Double = RiskCalculations.BYBIT_TIER1_MMR
 )
 
 data class SignalsUiState(
     val balance: AccountBalanceSummary = AccountBalanceSummary(),
-    val activeSignal: SniperSignal,
-    val remainingSeconds: Int,
+    val wsStatus: WsConnectionStatus = WsConnectionStatus.CONNECTING,
+    val latencyMs: Long? = null,
+    val liveTickers: Map<String, LiveTicker> = emptyMap(),
+    val isScanning: Boolean = true,
+    val lastScanError: String? = null,
+    val lastScanTimestampMs: Long? = null,
+    val scanResults: List<PairScanResult> = emptyList(),
+    val activeSignal: SniperSignal? = null,
+    val remainingSeconds: Int = 0,
     val leverage: Int = 10,
     val riskPercent: Double = 1.0,
-    val calculation: IsolatedFuturesCalculation,
+    val calculation: IsolatedFuturesCalculation? = null,
     val actionBanner: String? = null,
     val actionBannerIsError: Boolean = false
 )
 
-class SignalsViewModel : ViewModel() {
+class SignalsViewModel(
+    private val bybitPublicWebSocket: BybitPublicWebSocket,
+    private val bybitMarketClient: BybitMarketClient,
+    private val strategyEngine: StrategyEngine
+) : ViewModel() {
 
-    private val signalQueue = listOf(
-        SniperSignal(
-            id = "sig_btc_1",
-            symbol = "BTCUSDT",
-            baseAsset = "BTC",
-            direction = TradeDirection.LONG,
-            strategyName = "Trend + Pullback (1h)",
-            entryPrice = 90_450.00,
-            stopLossPrice = 88_640.00,
-            takeProfitPrice = 94_070.00,
-            expiresInSeconds = 14 * 60 + 32
-        ),
-        SniperSignal(
-            id = "sig_eth_2",
-            symbol = "ETHUSDT",
-            baseAsset = "ETH",
-            direction = TradeDirection.SHORT,
-            strategyName = "Liquidity Sweep + Reversal (15m)",
-            entryPrice = 3_240.00,
-            stopLossPrice = 3_304.80,
-            takeProfitPrice = 3_078.00,
-            expiresInSeconds = 9 * 60 + 45
-        ),
-        SniperSignal(
-            id = "sig_sol_3",
-            symbol = "SOLUSDT",
-            baseAsset = "SOL",
-            direction = TradeDirection.LONG,
-            strategyName = "EMA50 Breakout + Retest (1h)",
-            entryPrice = 198.50,
-            stopLossPrice = 194.53,
-            takeProfitPrice = 208.42,
-            expiresInSeconds = 18 * 60 + 15
-        )
-    )
-
-    private var currentSignalIndex = 0
     private val riskPresets = listOf(0.5, 1.0, 1.5, 2.0)
+    private val trackedSymbols = BybitPublicWebSocket.DEFAULT_SYMBOLS
 
-    private val _uiState = MutableStateFlow(createInitialState())
+    private val detectedSignals = mutableListOf<SniperSignal>()
+    private val rejectedSignalIds = mutableSetOf<String>()
+
+    private val _uiState = MutableStateFlow(SignalsUiState())
     val uiState: StateFlow<SignalsUiState> = _uiState.asStateFlow()
 
     init {
+        bybitPublicWebSocket.connect()
+        observeLiveMarketStream()
         startExpiryTicker()
+        startPeriodicScanner()
     }
 
-    private fun createInitialState(): SignalsUiState {
-        val balance = AccountBalanceSummary()
-        val signal = signalQueue[currentSignalIndex]
-        val leverage = 10
-        val riskPercent = 1.0
-        return SignalsUiState(
-            balance = balance,
-            activeSignal = signal,
-            remainingSeconds = signal.expiresInSeconds,
-            leverage = leverage,
-            riskPercent = riskPercent,
-            calculation = compute(balance, signal, leverage, riskPercent)
-        )
+    private fun observeLiveMarketStream() {
+        viewModelScope.launch {
+            bybitPublicWebSocket.streamState.collect { stream ->
+                _uiState.update { state ->
+                    state.copy(
+                        wsStatus = stream.status,
+                        latencyMs = stream.latencyMs,
+                        liveTickers = stream.tickers
+                    )
+                }
+            }
+        }
     }
 
     private fun startExpiryTicker() {
         viewModelScope.launch {
-            while (true) {
+            while (isActive) {
                 delay(1_000L)
                 _uiState.update { state ->
-                    if (state.remainingSeconds > 0) {
+                    if (state.activeSignal != null && state.remainingSeconds > 0) {
                         state.copy(remainingSeconds = state.remainingSeconds - 1)
                     } else {
                         state
@@ -124,12 +121,138 @@ class SignalsViewModel : ViewModel() {
         }
     }
 
+    private fun startPeriodicScanner() {
+        viewModelScope.launch {
+            scanMarket(manual = false)
+            while (isActive) {
+                delay(AUTO_RESCAN_INTERVAL_MS)
+                scanMarket(manual = false)
+            }
+        }
+    }
+
+    fun rescanNow() {
+        rejectedSignalIds.clear()
+        viewModelScope.launch {
+            scanMarket(manual = true)
+        }
+    }
+
+    private suspend fun scanMarket(manual: Boolean) {
+        _uiState.update {
+            it.copy(
+                isScanning = true,
+                lastScanError = null,
+                actionBanner = if (manual) null else it.actionBanner
+            )
+        }
+
+        val currentState = _uiState.value
+        val nowMs = System.currentTimeMillis()
+        val errors = mutableListOf<String>()
+
+        val results = coroutineScope {
+            trackedSymbols.map { symbol ->
+                async {
+                    val h1Deferred = async {
+                        bybitMarketClient.fetchKlines(symbol, KlineInterval.H1, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
+                    }
+                    val h4Deferred = async {
+                        bybitMarketClient.fetchKlines(symbol, KlineInterval.H4, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
+                    }
+
+                    val h1Res = h1Deferred.await()
+                    val h4Res = h4Deferred.await()
+
+                    if (h1Res.isFailure || h4Res.isFailure) {
+                        val err = h1Res.exceptionOrNull()?.message
+                            ?: h4Res.exceptionOrNull()?.message
+                            ?: "Kline request failed"
+                        synchronized(errors) { errors.add("$symbol: $err") }
+                        return@async null
+                    }
+
+                    val closed1h = dropFormingCandle(h1Res.getOrDefault(emptyList()), KlineInterval.H1, nowMs)
+                    val closed4h = dropFormingCandle(h4Res.getOrDefault(emptyList()), KlineInterval.H4, nowMs)
+
+                    strategyEngine.evaluatePair(
+                        symbol = symbol,
+                        candles1h = closed1h,
+                        candles4h = closed4h,
+                        equityUsdt = currentState.balance.totalEquityUsdt,
+                        availableBalanceUsdt = currentState.balance.availableUsdt,
+                        riskPercent = currentState.riskPercent,
+                        leverage = currentState.leverage,
+                        nowMs = nowMs
+                    )
+                }
+            }.awaitAll().filterNotNull()
+        }
+
+        detectedSignals.clear()
+        results.mapNotNull { it.signal }
+            .map { it.toSniperSignal() }
+            .filterNot { rejectedSignalIds.contains(it.id) }
+            .forEach { detectedSignals.add(it) }
+
+        val nextActive = detectedSignals.firstOrNull()
+
+        _uiState.update { state ->
+            val calc = nextActive?.let {
+                compute(state.balance, it, state.leverage, state.riskPercent)
+            }
+            state.copy(
+                isScanning = false,
+                lastScanTimestampMs = System.currentTimeMillis(),
+                lastScanError = if (results.isEmpty() && errors.isNotEmpty()) errors.first() else null,
+                scanResults = results,
+                activeSignal = nextActive,
+                remainingSeconds = nextActive?.expiresInSeconds ?: 0,
+                calculation = calc
+            )
+        }
+    }
+
+    private fun dropFormingCandle(
+        candles: List<Candle>,
+        interval: KlineInterval,
+        nowMs: Long
+    ): List<Candle> {
+        if (candles.size <= 1) return candles
+        val last = candles.last()
+        return if (last.openTimeMs + interval.durationMs > nowMs) {
+            candles.dropLast(1)
+        } else {
+            candles
+        }
+    }
+
+    private fun StrategySignal.toSniperSignal(): SniperSignal {
+        return SniperSignal(
+            id = "${symbol}_${direction.name}_${entryPrice.toLong()}",
+            symbol = symbol,
+            baseAsset = baseAsset,
+            direction = direction,
+            strategyName = strategyName,
+            entryPrice = entryPrice,
+            stopLossPrice = stopLossPrice,
+            takeProfitPrice = tp2Price, // Primary R:R 1:2.5 (>= 1:2.0)
+            tp1Price = tp1Price,
+            tp2Price = tp2Price,
+            tp3Price = tp3Price,
+            expiresInSeconds = SIGNAL_TTL_SECONDS
+        )
+    }
+
     fun onLeverageChanged(newLeverage: Int) {
         val clamped = newLeverage.coerceIn(1, 50)
         _uiState.update { state ->
+            val calc = state.activeSignal?.let {
+                compute(state.balance, it, clamped, state.riskPercent)
+            }
             state.copy(
                 leverage = clamped,
-                calculation = compute(state.balance, state.activeSignal, clamped, state.riskPercent),
+                calculation = calc,
                 actionBanner = null
             )
         }
@@ -139,24 +262,36 @@ class SignalsViewModel : ViewModel() {
         _uiState.update { state ->
             val currentIdx = riskPresets.indexOfFirst { it == state.riskPercent }
             val nextRisk = riskPresets[(currentIdx + 1) % riskPresets.size]
+            val calc = state.activeSignal?.let {
+                compute(state.balance, it, state.leverage, nextRisk)
+            }
             state.copy(
                 riskPercent = nextRisk,
-                calculation = compute(state.balance, state.activeSignal, state.leverage, nextRisk),
+                calculation = calc,
                 actionBanner = null
             )
         }
     }
 
     fun rejectCurrentSignal() {
-        val rejectedSymbol = _uiState.value.activeSignal.symbol
-        currentSignalIndex = (currentSignalIndex + 1) % signalQueue.size
-        val nextSignal = signalQueue[currentSignalIndex]
+        val current = _uiState.value.activeSignal ?: return
+        rejectedSignalIds.add(current.id)
+        detectedSignals.removeAll { it.id == current.id }
+
+        val nextSignal = detectedSignals.firstOrNull()
         _uiState.update { state ->
+            val calc = nextSignal?.let {
+                compute(state.balance, it, state.leverage, state.riskPercent)
+            }
             state.copy(
                 activeSignal = nextSignal,
-                remainingSeconds = nextSignal.expiresInSeconds,
-                calculation = compute(state.balance, nextSignal, state.leverage, state.riskPercent),
-                actionBanner = "$rejectedSymbol signal rejected. Loaded next setup: ${nextSignal.symbol}.",
+                remainingSeconds = nextSignal?.expiresInSeconds ?: 0,
+                calculation = calc,
+                actionBanner = if (nextSignal != null) {
+                    "${current.symbol} rejected. Loaded ${nextSignal.symbol} setup."
+                } else {
+                    "${current.symbol} signal rejected. Returning to live Bybit Mainnet scanner."
+                },
                 actionBannerIsError = false
             )
         }
@@ -164,7 +299,8 @@ class SignalsViewModel : ViewModel() {
 
     fun confirmCurrentSignal() {
         val state = _uiState.value
-        val calc = state.calculation
+        val signal = state.activeSignal ?: return
+        val calc = state.calculation ?: return
         if (!calc.canConfirm) {
             val reason = when {
                 !calc.hasValidStopLoss -> "Order blocked: mandatory Stop-Loss is missing or invalid."
@@ -180,13 +316,12 @@ class SignalsViewModel : ViewModel() {
             availableUsdt = (state.balance.availableUsdt - calc.requiredMarginUsdt).coerceAtLeast(0.0),
             marginUsdt = state.balance.marginUsdt + calc.requiredMarginUsdt
         )
-        val dirLabel = state.activeSignal.direction.name
-        val summary = "Queued $dirLabel ${state.activeSignal.symbol} (${state.leverage}X Isolated) • Margin $${"%.2f".format(calc.requiredMarginUsdt)} USDT"
+        val summary = "Queued ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated) • Margin $${"%.2f".format(calc.requiredMarginUsdt)} USDT"
 
         _uiState.update {
             it.copy(
                 balance = updatedBalance,
-                calculation = compute(updatedBalance, it.activeSignal, it.leverage, it.riskPercent),
+                calculation = compute(updatedBalance, signal, it.leverage, it.riskPercent),
                 actionBanner = summary,
                 actionBannerIsError = false
             )
@@ -217,9 +352,12 @@ class SignalsViewModel : ViewModel() {
                 availableUsdt = state.balance.totalEquityUsdt,
                 marginUsdt = 0.0
             )
+            val calc = state.activeSignal?.let {
+                compute(releasedBalance, it, state.leverage, state.riskPercent)
+            }
             state.copy(
                 balance = releasedBalance,
-                calculation = compute(releasedBalance, state.activeSignal, state.leverage, state.riskPercent),
+                calculation = calc,
                 actionBanner = "One-Tap Command: Close All executed. Active margin released.",
                 actionBannerIsError = false
             )
@@ -245,5 +383,25 @@ class SignalsViewModel : ViewModel() {
                 maintenanceMarginRate = signal.maintenanceMarginRate
             )
         )
+    }
+
+    class Factory(
+        private val bybitPublicWebSocket: BybitPublicWebSocket,
+        private val bybitMarketClient: BybitMarketClient,
+        private val strategyEngine: StrategyEngine
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return SignalsViewModel(
+                bybitPublicWebSocket = bybitPublicWebSocket,
+                bybitMarketClient = bybitMarketClient,
+                strategyEngine = strategyEngine
+            ) as T
+        }
+    }
+
+    companion object {
+        private const val AUTO_RESCAN_INTERVAL_MS = 60_000L
+        private const val SIGNAL_TTL_SECONDS = 15 * 60
     }
 }

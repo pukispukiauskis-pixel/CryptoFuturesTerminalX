@@ -31,14 +31,38 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.cftx.terminal.data.api.WsConnectionStatus
 import com.cftx.terminal.ui.theme.CftxColors
 
 @Composable
 fun TerminalTopBar(
     hasNotificationDot: Boolean,
     onNotificationClick: () -> Unit,
+    wsStatus: WsConnectionStatus = WsConnectionStatus.CONNECTED,
+    latencyMs: Long? = null,
     modifier: Modifier = Modifier
 ) {
+    val (dotColor, bgColor, borderColor, textColor) = when (wsStatus) {
+        WsConnectionStatus.CONNECTED -> Quad(
+            CftxColors.LongGreen,
+            CftxColors.LongGreenSurface,
+            CftxColors.LongGreenBorder,
+            CftxColors.LongGreen
+        )
+        WsConnectionStatus.CONNECTING -> Quad(
+            CftxColors.LiqOrange,
+            CftxColors.LiqOrangeSurface,
+            CftxColors.LiqOrange.copy(alpha = 0.45f),
+            CftxColors.LiqOrange
+        )
+        WsConnectionStatus.DISCONNECTED -> Quad(
+            CftxColors.ShortRed,
+            CftxColors.ShortRedSurface,
+            CftxColors.ShortRed.copy(alpha = 0.45f),
+            CftxColors.ShortRed
+        )
+    }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -86,14 +110,14 @@ fun TerminalTopBar(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                // BYBIT MAINNET live pill badge
+                // BYBIT MAINNET live WebSocket pill badge (green connected / orange connecting / red offline)
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
-                        .background(CftxColors.LongGreenSurface)
+                        .background(bgColor)
                         .border(
                             width = 1.dp,
-                            color = CftxColors.LongGreenBorder,
+                            color = borderColor,
                             shape = RoundedCornerShape(50)
                         )
                         .padding(horizontal = 10.dp, vertical = 5.dp),
@@ -103,19 +127,24 @@ fun TerminalTopBar(
                         modifier = Modifier
                             .size(7.dp)
                             .clip(CircleShape)
-                            .background(CftxColors.LongGreen)
+                            .background(dotColor)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
+                    val pillText = if (wsStatus == WsConnectionStatus.CONNECTED && latencyMs != null) {
+                        "BYBIT MAINNET • ${latencyMs}ms"
+                    } else {
+                        "BYBIT MAINNET"
+                    }
                     Text(
-                        text = "BYBIT MAINNET",
-                        color = CftxColors.LongGreen,
-                        fontSize = 10.sp,
+                        text = pillText,
+                        color = textColor,
+                        fontSize = 9.5.sp,
                         fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.6.sp
+                        letterSpacing = 0.5.sp
                     )
                 }
 
-                Spacer(modifier = Modifier.width(10.dp))
+                Spacer(modifier = Modifier.width(8.dp))
 
                 Box(
                     modifier = Modifier
@@ -146,3 +175,10 @@ fun TerminalTopBar(
         HorizontalDivider(thickness = 1.dp, color = CftxColors.Border)
     }
 }
+
+private data class Quad<A, B, C, D>(
+    val first: A,
+    val second: B,
+    val third: C,
+    val fourth: D
+)

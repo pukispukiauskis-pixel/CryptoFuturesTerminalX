@@ -4,12 +4,16 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.cftx.terminal.data.api.BybitApiClient
+import com.cftx.terminal.data.api.BybitMarketClient
+import com.cftx.terminal.data.api.BybitPublicWebSocket
+import com.cftx.terminal.data.api.MarketStreamState
 import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.update.ApkInstaller
 import com.cftx.terminal.data.update.ReleaseManifest
 import com.cftx.terminal.data.update.UpdateChecker
 import com.cftx.terminal.data.update.UpdateState
 import com.cftx.terminal.domain.engine.ApiKeyStatus
+import com.cftx.terminal.domain.engine.StrategyEngine
 import com.cftx.terminal.domain.engine.TerminalSessionState
 import com.cftx.terminal.ui.components.TerminalTab
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +34,9 @@ data class MainTerminalUiState(
 class MainTerminalViewModel(
     private val secureVault: SecureVault,
     private val bybitApiClient: BybitApiClient,
+    val bybitMarketClient: BybitMarketClient,
+    val bybitPublicWebSocket: BybitPublicWebSocket,
+    val strategyEngine: StrategyEngine,
     private val updateChecker: UpdateChecker,
     private val apkInstaller: ApkInstaller
 ) : ViewModel() {
@@ -51,8 +58,10 @@ class MainTerminalViewModel(
     val uiState: StateFlow<MainTerminalUiState> = _uiState.asStateFlow()
 
     val updateState: StateFlow<UpdateState> = updateChecker.state
+    val marketStreamState: StateFlow<MarketStreamState> = bybitPublicWebSocket.streamState
 
     init {
+        bybitPublicWebSocket.connect()
         refreshConnectionHealth()
         checkForAppUpdateSilently()
     }
@@ -158,6 +167,7 @@ class MainTerminalViewModel(
     }
 
     fun signOut(onSignedOut: () -> Unit) {
+        bybitPublicWebSocket.disconnect()
         secureVault.setSessionAuthenticated(false)
         onSignedOut()
     }
@@ -173,6 +183,9 @@ class MainTerminalViewModel(
     class Factory(
         private val secureVault: SecureVault,
         private val bybitApiClient: BybitApiClient,
+        private val bybitMarketClient: BybitMarketClient,
+        private val bybitPublicWebSocket: BybitPublicWebSocket,
+        private val strategyEngine: StrategyEngine,
         private val updateChecker: UpdateChecker,
         private val apkInstaller: ApkInstaller
     ) : ViewModelProvider.Factory {
@@ -181,6 +194,9 @@ class MainTerminalViewModel(
             return MainTerminalViewModel(
                 secureVault = secureVault,
                 bybitApiClient = bybitApiClient,
+                bybitMarketClient = bybitMarketClient,
+                bybitPublicWebSocket = bybitPublicWebSocket,
+                strategyEngine = strategyEngine,
                 updateChecker = updateChecker,
                 apkInstaller = apkInstaller
             ) as T

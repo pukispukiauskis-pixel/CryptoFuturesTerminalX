@@ -2,9 +2,12 @@ package com.cftx.terminal
 
 import android.app.Application
 import com.cftx.terminal.data.api.BybitApiClient
+import com.cftx.terminal.data.api.BybitMarketClient
+import com.cftx.terminal.data.api.BybitPublicWebSocket
 import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.update.ApkInstaller
 import com.cftx.terminal.data.update.UpdateChecker
+import com.cftx.terminal.domain.engine.StrategyEngine
 
 class CftxApplication : Application() {
 
@@ -12,6 +15,15 @@ class CftxApplication : Application() {
         private set
 
     lateinit var bybitApiClient: BybitApiClient
+        private set
+
+    lateinit var bybitMarketClient: BybitMarketClient
+        private set
+
+    lateinit var bybitPublicWebSocket: BybitPublicWebSocket
+        private set
+
+    lateinit var strategyEngine: StrategyEngine
         private set
 
     lateinit var updateChecker: UpdateChecker
@@ -24,6 +36,9 @@ class CftxApplication : Application() {
         super.onCreate()
         secureVault = SecureVault(this)
         bybitApiClient = BybitApiClient()
+        bybitMarketClient = BybitMarketClient()
+        bybitPublicWebSocket = BybitPublicWebSocket()
+        strategyEngine = StrategyEngine()
         updateChecker = UpdateChecker(this)
         apkInstaller = ApkInstaller(this)
     }

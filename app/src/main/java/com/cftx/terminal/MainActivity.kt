@@ -89,6 +89,9 @@ private fun CftxRootNav(app: CftxApplication) {
                 factory = MainTerminalViewModel.Factory(
                     secureVault = app.secureVault,
                     bybitApiClient = app.bybitApiClient,
+                    bybitMarketClient = app.bybitMarketClient,
+                    bybitPublicWebSocket = app.bybitPublicWebSocket,
+                    strategyEngine = app.strategyEngine,
                     updateChecker = app.updateChecker,
                     apkInstaller = app.apkInstaller
                 )
