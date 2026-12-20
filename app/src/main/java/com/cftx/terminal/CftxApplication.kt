@@ -9,6 +9,10 @@ import com.cftx.terminal.data.api.SecureVaultCredentialsProvider
 import com.cftx.terminal.data.local.CftxDatabase
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SecureVault
+import com.cftx.terminal.data.local.SignalAlertStore
+import com.cftx.terminal.data.local.WatchlistStore
+import com.cftx.terminal.data.notifications.BackgroundScannerScheduler
+import com.cftx.terminal.data.notifications.SignalNotificationManager
 import com.cftx.terminal.data.update.ApkInstaller
 import com.cftx.terminal.data.update.UpdateChecker
 import com.cftx.terminal.domain.engine.StrategyEngine
@@ -19,6 +23,15 @@ class CftxApplication : Application() {
         private set
 
     lateinit var riskSettingsStore: RiskSettingsStore
+        private set
+
+    lateinit var watchlistStore: WatchlistStore
+        private set
+
+    lateinit var signalAlertStore: SignalAlertStore
+        private set
+
+    lateinit var signalNotificationManager: SignalNotificationManager
         private set
 
     lateinit var database: CftxDatabase
@@ -49,6 +62,13 @@ class CftxApplication : Application() {
         super.onCreate()
         secureVault = SecureVault(this)
         riskSettingsStore = RiskSettingsStore(this)
+        watchlistStore = WatchlistStore(this)
+        signalAlertStore = SignalAlertStore(this)
+        signalNotificationManager = SignalNotificationManager(this)
+        signalNotificationManager.ensureChannel()
+        if (signalAlertStore.backgroundAlertsEnabled.value) {
+            BackgroundScannerScheduler.schedulePeriodicScan(this)
+        }
         database = CftxDatabase.getInstance(this)
         bybitApiClient = BybitApiClient()
         bybitPrivateApiClient = BybitPrivateApiClient(
@@ -56,7 +76,9 @@ class CftxApplication : Application() {
             riskSettingsProvider = { riskSettingsStore.settings.value }
         )
         bybitMarketClient = BybitMarketClient()
-        bybitPublicWebSocket = BybitPublicWebSocket()
+        bybitPublicWebSocket = BybitPublicWebSocket(
+            initialSymbols = watchlistStore.currentSymbols()
+        )
         strategyEngine = StrategyEngine()
         updateChecker = UpdateChecker(this)
         apkInstaller = ApkInstaller(this)

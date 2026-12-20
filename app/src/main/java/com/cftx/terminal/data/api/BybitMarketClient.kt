@@ -18,14 +18,20 @@ data class Candle(
     val volume: Double
 )
 
+data class LinearInstrument(
+    val symbol: String,
+    val baseCoin: String,
+    val quoteCoin: String,
+    val maxLeverage: String
+)
+
 enum class KlineInterval(val bybitCode: String, val durationMs: Long) {
     H1("60", 60L * 60L * 1_000L),
     H4("240", 4L * 60L * 60L * 1_000L)
 }
 
 /**
- * Public Bybit V5 Linear Perpetual market data client (/v5/market/kline).
- * Fetches 1h and 4h candle history (250 candles) sorted chronologically (oldest -> newest).
+ * Public Bybit V5 Linear Perpetual market data client (/v5/market/kline & /v5/market/instruments-info).
  */
 class BybitMarketClient(
     private val baseUrl: String = BuildConfig.BYBIT_MAINNET_BASE_URL,
@@ -63,6 +69,47 @@ class BybitMarketClient(
         }
     }
 
+    /**
+     * Fetches all active Bybit V5 Linear USDT Perpetual instruments:
+     * GET /v5/market/instruments-info?category=linear&status=Trading
+     */
+    suspend fun fetchLinearUsdtInstruments(): Result<List<LinearInstrument>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val collected = LinkedHashMap<String, LinearInstrument>()
+            var cursor = ""
+            var pages = 0
+
+            while (pages < 4) {
+                val urlBuilder = "$baseUrl/v5/market/instruments-info".toHttpUrl().newBuilder()
+                    .addQueryParameter("category", "linear")
+                    .addQueryParameter("status", "Trading")
+                    .addQueryParameter("limit", "1000")
+                if (cursor.isNotBlank()) {
+                    urlBuilder.addQueryParameter("cursor", cursor)
+                }
+
+                val request = Request.Builder()
+                    .url(urlBuilder.build())
+                    .get()
+                    .build()
+
+                val pageResult = httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        error("Bybit instruments HTTP ${response.code}")
+                    }
+                    parseLinearInstrumentsPage(response.body?.string().orEmpty())
+                }
+
+                pageResult.first.forEach { inst -> collected[inst.symbol] = inst }
+                cursor = pageResult.second
+                pages++
+                if (cursor.isBlank()) break
+            }
+
+            collected.values.sortedBy { it.symbol }
+        }
+    }
+
     companion object {
         const val DEFAULT_CANDLE_LIMIT = 250
 
@@ -95,8 +142,44 @@ class BybitMarketClient(
                     )
                 )
             }
-            // Bybit returns newest-first; sort ascending (oldest -> newest) for indicator math
             return candles.sortedBy { it.openTimeMs }
+        }
+
+        internal fun parseLinearInstrumentsPage(body: String): Pair<List<LinearInstrument>, String> {
+            val json = JSONObject(body)
+            val retCode = json.optInt("retCode", -1)
+            if (retCode != 0) {
+                val retMsg = json.optString("retMsg", "Bybit API error")
+                error("Bybit instruments error ($retCode): $retMsg")
+            }
+            val resultObj = json.optJSONObject("result") ?: return emptyList<LinearInstrument>() to ""
+            val nextCursor = resultObj.optString("nextPageCursor", "").trim()
+            val list = resultObj.optJSONArray("list") ?: return emptyList<LinearInstrument>() to nextCursor
+
+            val instruments = ArrayList<LinearInstrument>(list.length())
+            for (i in 0 until list.length()) {
+                val item = list.optJSONObject(i) ?: continue
+                val symbol = item.optString("symbol", "").trim().uppercase()
+                val quoteCoin = item.optString("quoteCoin", "").trim().uppercase()
+                val baseCoin = item.optString("baseCoin", symbol.removeSuffix("USDT")).trim().uppercase()
+                val contractType = item.optString("contractType", "")
+                val status = item.optString("status", "")
+
+                if (symbol.isBlank() || quoteCoin != "USDT") continue
+                if (contractType.isNotBlank() && !contractType.equals("LinearPerpetual", ignoreCase = true)) continue
+                if (status.isNotBlank() && !status.equals("Trading", ignoreCase = true)) continue
+
+                val maxLev = item.optJSONObject("leverageFilter")?.optString("maxLeverage", "50") ?: "50"
+                instruments.add(
+                    LinearInstrument(
+                        symbol = symbol,
+                        baseCoin = baseCoin,
+                        quoteCoin = quoteCoin,
+                        maxLeverage = maxLev
+                    )
+                )
+            }
+            return instruments to nextCursor
         }
     }
 }

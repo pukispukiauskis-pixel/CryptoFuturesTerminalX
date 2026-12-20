@@ -1,5 +1,6 @@
 package com.cftx.terminal.data.api
 
+import com.cftx.terminal.data.local.WatchlistLogic
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -45,11 +46,12 @@ data class MarketStreamState(
 
 /**
  * Public Bybit V5 Linear Perpetual WebSocket client (wss://stream.bybit.com/v5/public/linear).
- * Subscribes to BTCUSDT, ETHUSDT, SOLUSDT tickers with 20s heartbeat ping and exponential backoff reconnect.
+ * Supports dynamic Watchlist subscriptions (chunked to Bybit's 10-topic frame limit),
+ * 20s heartbeat ping with RTT latency tracking, and exponential backoff reconnect.
  */
 class BybitPublicWebSocket(
     private val wsUrl: String = DEFAULT_WS_URL,
-    private val symbols: List<String> = DEFAULT_SYMBOLS,
+    initialSymbols: List<String> = WatchlistLogic.DEFAULT_WATCHLIST,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -59,6 +61,9 @@ class BybitPublicWebSocket(
 
     private val _streamState = MutableStateFlow(MarketStreamState())
     val streamState: StateFlow<MarketStreamState> = _streamState.asStateFlow()
+
+    @Volatile
+    private var subscribedSymbols: Set<String> = initialSymbols.map { it.uppercase() }.toSet()
 
     @Volatile
     private var webSocket: WebSocket? = null
@@ -72,6 +77,22 @@ class BybitPublicWebSocket(
     private var reconnectAttempt = 0
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
+
+    @Synchronized
+    fun updateSymbols(newSymbols: List<String>) {
+        val target = newSymbols.map { it.trim().uppercase() }.filter { it.isNotEmpty() }.toSet()
+        if (target.isEmpty() || target == subscribedSymbols) return
+
+        val toSubscribe = (target - subscribedSymbols).toList()
+        val toUnsubscribe = (subscribedSymbols - target).toList()
+        subscribedSymbols = target
+
+        val activeWs = webSocket
+        if (activeWs != null && _streamState.value.status == WsConnectionStatus.CONNECTED) {
+            sendTopicBatch(activeWs, op = "unsubscribe", symbols = toUnsubscribe)
+            sendTopicBatch(activeWs, op = "subscribe", symbols = toSubscribe)
+        }
+    }
 
     @Synchronized
     fun connect() {
@@ -103,44 +124,47 @@ class BybitPublicWebSocket(
             .build()
 
         webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(ws: WebSocket, response: Response) {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
                 reconnectAttempt = 0
                 _streamState.update {
                     it.copy(status = WsConnectionStatus.CONNECTED, lastError = null)
                 }
-                subscribeTickers(ws)
-                startHeartbeat(ws)
-                // Send immediate ping to measure initial live RTT latency
-                sendPing(ws)
+                sendTopicBatch(webSocket, op = "subscribe", symbols = subscribedSymbols.toList())
+                startHeartbeat(webSocket)
+                sendPing(webSocket)
             }
 
-            override fun onMessage(ws: WebSocket, text: String) {
+            override fun onMessage(webSocket: WebSocket, text: String) {
                 handleMessage(text)
             }
 
-            override fun onClosing(ws: WebSocket, code: Int, reason: String) {
-                ws.close(1000, null)
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
             }
 
-            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                onConnectionLost(ws, reason.ifBlank { "WebSocket closed ($code)" })
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                onConnectionLost(webSocket, reason.ifBlank { "WebSocket closed ($code)" })
             }
 
-            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                onConnectionLost(ws, t.message ?: "WebSocket connection failed")
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                onConnectionLost(webSocket, t.message ?: "WebSocket connection failed")
             }
         })
     }
 
-    private fun subscribeTickers(ws: WebSocket) {
-        val args = JSONArray().apply {
-            symbols.forEach { symbol -> put("tickers.$symbol") }
+    private fun sendTopicBatch(ws: WebSocket, op: String, symbols: List<String>) {
+        if (symbols.isEmpty()) return
+        // Bybit V5 linear public WebSocket accepts up to 10 args per subscribe/unsubscribe message
+        symbols.chunked(MAX_ARGS_PER_FRAME).forEach { chunk ->
+            val args = JSONArray().apply {
+                chunk.forEach { symbol -> put("tickers.$symbol") }
+            }
+            val payload = JSONObject().apply {
+                put("op", op)
+                put("args", args)
+            }
+            ws.send(payload.toString())
         }
-        val payload = JSONObject().apply {
-            put("op", "subscribe")
-            put("args", args)
-        }
-        ws.send(payload.toString())
     }
 
     private fun startHeartbeat(ws: WebSocket) {
@@ -165,7 +189,6 @@ class BybitPublicWebSocket(
         runCatching {
             val json = JSONObject(raw)
 
-            // Handle pong latency measurement
             val op = json.optString("op", "")
             val retMsg = json.optString("ret_msg", "")
             if (op == "pong" || retMsg.equals("pong", ignoreCase = true)) {
@@ -176,7 +199,6 @@ class BybitPublicWebSocket(
                 return
             }
 
-            // Handle tickers.<SYMBOL> snapshot and delta updates
             val topic = json.optString("topic", "")
             if (!topic.startsWith("tickers.")) return
             val data = json.optJSONObject("data") ?: return
@@ -246,7 +268,8 @@ class BybitPublicWebSocket(
 
     companion object {
         const val DEFAULT_WS_URL = "wss://stream.bybit.com/v5/public/linear"
-        val DEFAULT_SYMBOLS = listOf("BTCUSDT", "ETHUSDT", "SOLUSDT")
+        val DEFAULT_SYMBOLS = WatchlistLogic.DEFAULT_WATCHLIST
+        private const val MAX_ARGS_PER_FRAME = 10
         private const val HEARTBEAT_INTERVAL_MS = 20_000L
         private const val INITIAL_BACKOFF_MS = 1_000L
         private const val MAX_BACKOFF_MS = 30_000L

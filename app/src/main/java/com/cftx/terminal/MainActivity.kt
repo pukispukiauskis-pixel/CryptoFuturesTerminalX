@@ -1,17 +1,22 @@
 package com.cftx.terminal
 
+import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.cftx.terminal.data.notifications.SignalNotificationManager
+import com.cftx.terminal.ui.components.TerminalTab
 import com.cftx.terminal.ui.screens.login.LoginScreen
 import com.cftx.terminal.ui.screens.login.LoginViewModel
 import com.cftx.terminal.ui.screens.main.MainTerminalScreen
@@ -22,6 +27,8 @@ import com.cftx.terminal.ui.theme.CftxTheme
 
 class MainActivity : FragmentActivity() {
 
+    private var openSignalsEventNonce by mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -30,13 +37,34 @@ class MainActivity : FragmentActivity() {
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
 
+        val launchedFromSignalAlert = isSignalNotificationIntent(intent)
+        if (launchedFromSignalAlert) {
+            openSignalsEventNonce++
+        }
+
         val app = application as CftxApplication
 
         setContent {
             CftxTheme {
-                CftxRootNav(app = app)
+                CftxRootNav(
+                    app = app,
+                    openSignalsNonce = openSignalsEventNonce
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isSignalNotificationIntent(intent)) {
+            openSignalsEventNonce++
+        }
+    }
+
+    private fun isSignalNotificationIntent(intent: Intent?): Boolean {
+        return intent?.getStringExtra(SignalNotificationManager.EXTRA_OPEN_TAB) ==
+            SignalNotificationManager.TAB_SIGNALS
     }
 }
 
@@ -47,10 +75,22 @@ private enum class RootDestination {
 }
 
 @Composable
-private fun CftxRootNav(app: CftxApplication) {
-    var destination by remember { mutableStateOf(RootDestination.SPLASH) }
+private fun CftxRootNav(
+    app: CftxApplication,
+    openSignalsNonce: Int
+) {
+    val startDirectSignals = openSignalsNonce > 0 && app.secureVault.isSessionAuthenticated()
+    var destination by remember {
+        mutableStateOf(if (startDirectSignals) RootDestination.MAIN_TERMINAL else RootDestination.SPLASH)
+    }
     var bootLatencyMs by remember { mutableStateOf<Long?>(null) }
     var bootMainnetReachable by remember { mutableStateOf(false) }
+
+    LaunchedEffect(openSignalsNonce) {
+        if (openSignalsNonce > 0 && app.secureVault.isSessionAuthenticated()) {
+            destination = RootDestination.MAIN_TERMINAL
+        }
+    }
 
     when (destination) {
         RootDestination.SPLASH -> {
@@ -62,7 +102,11 @@ private fun CftxRootNav(app: CftxApplication) {
                 onBootComplete = { latencyMs, reachable ->
                     bootLatencyMs = latencyMs
                     bootMainnetReachable = reachable
-                    destination = RootDestination.LOGIN
+                    destination = if (openSignalsNonce > 0 && app.secureVault.isSessionAuthenticated()) {
+                        RootDestination.MAIN_TERMINAL
+                    } else {
+                        RootDestination.LOGIN
+                    }
                 }
             )
         }
@@ -89,6 +133,9 @@ private fun CftxRootNav(app: CftxApplication) {
                 factory = MainTerminalViewModel.Factory(
                     secureVault = app.secureVault,
                     riskSettingsStore = app.riskSettingsStore,
+                    watchlistStore = app.watchlistStore,
+                    signalAlertStore = app.signalAlertStore,
+                    signalNotificationManager = app.signalNotificationManager,
                     bybitApiClient = app.bybitApiClient,
                     bybitPrivateApiClient = app.bybitPrivateApiClient,
                     bybitMarketClient = app.bybitMarketClient,
@@ -99,6 +146,11 @@ private fun CftxRootNav(app: CftxApplication) {
                     apkInstaller = app.apkInstaller
                 )
             )
+            LaunchedEffect(openSignalsNonce) {
+                if (openSignalsNonce > 0) {
+                    mainViewModel.selectTab(TerminalTab.SIGNALS)
+                }
+            }
             MainTerminalScreen(
                 viewModel = mainViewModel,
                 onSignedOut = {

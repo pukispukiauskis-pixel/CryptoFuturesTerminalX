@@ -9,11 +9,13 @@ import com.cftx.terminal.data.api.BybitPrivateApiClient
 import com.cftx.terminal.data.api.BybitPublicWebSocket
 import com.cftx.terminal.data.api.Candle
 import com.cftx.terminal.data.api.KlineInterval
+import com.cftx.terminal.data.api.LinearInstrument
 import com.cftx.terminal.data.api.LiveTicker
 import com.cftx.terminal.data.api.WsConnectionStatus
 import com.cftx.terminal.data.local.PositionEntity
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.TradeJournalDao
+import com.cftx.terminal.data.local.WatchlistStore
 import com.cftx.terminal.domain.engine.IsolatedFuturesCalculation
 import com.cftx.terminal.domain.engine.IsolatedFuturesInput
 import com.cftx.terminal.domain.engine.PairScanResult
@@ -31,7 +33,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.Locale
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 data class AccountBalanceSummary(
     val totalEquityUsdt: Double = 0.0,
@@ -63,11 +66,18 @@ data class SignalsUiState(
     val wsStatus: WsConnectionStatus = WsConnectionStatus.CONNECTING,
     val latencyMs: Long? = null,
     val liveTickers: Map<String, LiveTicker> = emptyMap(),
+    val watchlistSymbols: List<String> = emptyList(),
+    val showWatchlistDialog: Boolean = false,
+    val watchlistSearchQuery: String = "",
+    val availableInstruments: List<LinearInstrument> = emptyList(),
+    val isLoadingInstruments: Boolean = false,
+    val instrumentsError: String? = null,
     val isScanning: Boolean = true,
     val lastScanError: String? = null,
     val lastScanTimestampMs: Long? = null,
     val scanResults: List<PairScanResult> = emptyList(),
     val activeSignal: SniperSignal? = null,
+    val activeSignalCount: Int = 0,
     val remainingSeconds: Int = 0,
     val leverage: Int = 10,
     val riskPercent: Double = 1.0,
@@ -82,17 +92,18 @@ class SignalsViewModel(
     private val bybitPrivateApiClient: BybitPrivateApiClient,
     private val strategyEngine: StrategyEngine,
     private val tradeJournalDao: TradeJournalDao,
-    private val riskSettingsStore: RiskSettingsStore
+    private val riskSettingsStore: RiskSettingsStore,
+    private val watchlistStore: WatchlistStore
 ) : ViewModel() {
 
     private val riskPresets = listOf(0.5, 1.0, 1.5, 2.0)
-    private val trackedSymbols = BybitPublicWebSocket.DEFAULT_SYMBOLS
 
     private val detectedSignals = mutableListOf<SniperSignal>()
     private val rejectedSignalIds = mutableSetOf<String>()
 
     private val _uiState = MutableStateFlow(
         SignalsUiState(
+            watchlistSymbols = watchlistStore.currentSymbols(),
             riskPercent = riskSettingsStore.settings.value.defaultRiskPercent,
             leverage = 10.coerceAtMost(riskSettingsStore.settings.value.maxLeverage)
         )
@@ -100,12 +111,74 @@ class SignalsViewModel(
     val uiState: StateFlow<SignalsUiState> = _uiState.asStateFlow()
 
     init {
+        bybitPublicWebSocket.updateSymbols(watchlistStore.currentSymbols())
         bybitPublicWebSocket.connect()
+        observeWatchlist()
         observeLiveMarketStream()
         observeRiskDefaults()
         refreshWalletBalance()
         startExpiryTicker()
         startPeriodicScanner()
+    }
+
+    private fun observeWatchlist() {
+        viewModelScope.launch {
+            watchlistStore.symbols.collect { symbols ->
+                val changed = symbols != _uiState.value.watchlistSymbols
+                _uiState.update { it.copy(watchlistSymbols = symbols) }
+                bybitPublicWebSocket.updateSymbols(symbols)
+                if (changed) {
+                    scanMarket(manual = false)
+                }
+            }
+        }
+    }
+
+    fun openWatchlistDialog() {
+        _uiState.update { it.copy(showWatchlistDialog = true, instrumentsError = null) }
+        if (_uiState.value.availableInstruments.isEmpty()) {
+            loadAllBybitLinearInstruments()
+        }
+    }
+
+    fun dismissWatchlistDialog() {
+        _uiState.update { it.copy(showWatchlistDialog = false, watchlistSearchQuery = "") }
+    }
+
+    fun onWatchlistSearchChanged(query: String) {
+        _uiState.update { it.copy(watchlistSearchQuery = query) }
+    }
+
+    fun toggleWatchlistSymbol(symbol: String) {
+        watchlistStore.toggleSymbol(symbol)
+    }
+
+    fun resetWatchlistDefaults() {
+        watchlistStore.resetToDefaults()
+    }
+
+    fun loadAllBybitLinearInstruments() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingInstruments = true, instrumentsError = null) }
+            bybitMarketClient.fetchLinearUsdtInstruments()
+                .onSuccess { list ->
+                    _uiState.update {
+                        it.copy(
+                            availableInstruments = list,
+                            isLoadingInstruments = false,
+                            instrumentsError = null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoadingInstruments = false,
+                            instrumentsError = err.message ?: "Unable to fetch Bybit USDT pairs"
+                        )
+                    }
+                }
+        }
     }
 
     private fun observeRiskDefaults() {
@@ -225,6 +298,7 @@ class SignalsViewModel(
     }
 
     private suspend fun scanMarket(manual: Boolean) {
+        val symbolsToScan = watchlistStore.currentSymbols()
         _uiState.update {
             it.copy(
                 isScanning = true,
@@ -239,40 +313,45 @@ class SignalsViewModel(
         val evalEquity = currentState.balance.totalEquityUsdt.takeIf { it > 0.0 } ?: 10_000.0
         val evalAvail = currentState.balance.availableUsdt.takeIf { it > 0.0 } ?: evalEquity
 
+        // Limit parallel Bybit kline requests to stay comfortably within public rate limits
+        val concurrencyGate = Semaphore(permits = 4)
+
         val results = coroutineScope {
-            trackedSymbols.map { symbol ->
+            symbolsToScan.map { symbol ->
                 async {
-                    val h1Deferred = async {
-                        bybitMarketClient.fetchKlines(symbol, KlineInterval.H1, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
+                    concurrencyGate.withPermit {
+                        val h1Deferred = async {
+                            bybitMarketClient.fetchKlines(symbol, KlineInterval.H1, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
+                        }
+                        val h4Deferred = async {
+                            bybitMarketClient.fetchKlines(symbol, KlineInterval.H4, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
+                        }
+
+                        val h1Res = h1Deferred.await()
+                        val h4Res = h4Deferred.await()
+
+                        if (h1Res.isFailure || h4Res.isFailure) {
+                            val err = h1Res.exceptionOrNull()?.message
+                                ?: h4Res.exceptionOrNull()?.message
+                                ?: "Kline request failed"
+                            synchronized(errors) { errors.add("$symbol: $err") }
+                            return@withPermit null
+                        }
+
+                        val closed1h = dropFormingCandle(h1Res.getOrDefault(emptyList()), KlineInterval.H1, nowMs)
+                        val closed4h = dropFormingCandle(h4Res.getOrDefault(emptyList()), KlineInterval.H4, nowMs)
+
+                        strategyEngine.evaluatePair(
+                            symbol = symbol,
+                            candles1h = closed1h,
+                            candles4h = closed4h,
+                            equityUsdt = evalEquity,
+                            availableBalanceUsdt = evalAvail,
+                            riskPercent = currentState.riskPercent,
+                            leverage = currentState.leverage,
+                            nowMs = nowMs
+                        )
                     }
-                    val h4Deferred = async {
-                        bybitMarketClient.fetchKlines(symbol, KlineInterval.H4, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
-                    }
-
-                    val h1Res = h1Deferred.await()
-                    val h4Res = h4Deferred.await()
-
-                    if (h1Res.isFailure || h4Res.isFailure) {
-                        val err = h1Res.exceptionOrNull()?.message
-                            ?: h4Res.exceptionOrNull()?.message
-                            ?: "Kline request failed"
-                        synchronized(errors) { errors.add("$symbol: $err") }
-                        return@async null
-                    }
-
-                    val closed1h = dropFormingCandle(h1Res.getOrDefault(emptyList()), KlineInterval.H1, nowMs)
-                    val closed4h = dropFormingCandle(h4Res.getOrDefault(emptyList()), KlineInterval.H4, nowMs)
-
-                    strategyEngine.evaluatePair(
-                        symbol = symbol,
-                        candles1h = closed1h,
-                        candles4h = closed4h,
-                        equityUsdt = evalEquity,
-                        availableBalanceUsdt = evalAvail,
-                        riskPercent = currentState.riskPercent,
-                        leverage = currentState.leverage,
-                        nowMs = nowMs
-                    )
                 }
             }.awaitAll().filterNotNull()
         }
@@ -295,6 +374,7 @@ class SignalsViewModel(
                 lastScanError = if (results.isEmpty() && errors.isNotEmpty()) errors.first() else null,
                 scanResults = results,
                 activeSignal = nextActive,
+                activeSignalCount = detectedSignals.size,
                 remainingSeconds = nextActive?.expiresInSeconds ?: 0,
                 calculation = calc
             )
@@ -379,6 +459,7 @@ class SignalsViewModel(
             }
             state.copy(
                 activeSignal = nextSignal,
+                activeSignalCount = detectedSignals.size,
                 remainingSeconds = nextSignal?.expiresInSeconds ?: 0,
                 calculation = calc,
                 actionBanner = if (nextSignal != null) {
@@ -618,7 +699,8 @@ class SignalsViewModel(
         private val bybitPrivateApiClient: BybitPrivateApiClient,
         private val strategyEngine: StrategyEngine,
         private val tradeJournalDao: TradeJournalDao,
-        private val riskSettingsStore: RiskSettingsStore
+        private val riskSettingsStore: RiskSettingsStore,
+        private val watchlistStore: WatchlistStore
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -628,7 +710,8 @@ class SignalsViewModel(
                 bybitPrivateApiClient = bybitPrivateApiClient,
                 strategyEngine = strategyEngine,
                 tradeJournalDao = tradeJournalDao,
-                riskSettingsStore = riskSettingsStore
+                riskSettingsStore = riskSettingsStore,
+                watchlistStore = watchlistStore
             ) as T
         }
     }

@@ -1,7 +1,11 @@
 package com.cftx.terminal.ui.screens.settings
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -30,6 +34,7 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Shield
@@ -94,9 +99,43 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
 
     var apiExpanded by remember { mutableStateOf(true) }
+    var alertsExpanded by remember { mutableStateOf(true) }
     var riskExpanded by remember { mutableStateOf(true) }
     var backupExpanded by remember { mutableStateOf(true) }
     var updatesExpanded by remember { mutableStateOf(true) }
+    var pendingNotificationAction by remember { mutableStateOf<String?>(null) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingNotificationAction
+        pendingNotificationAction = null
+        if (granted) {
+            when (action) {
+                "ENABLE_BG" -> viewModel.setBackgroundAlertsEnabled(context, true)
+                "SEND_TEST" -> viewModel.sendTestNotification()
+            }
+        } else {
+            viewModel.onNotificationPermissionDenied()
+        }
+    }
+
+    fun requestOrRunNotificationAction(action: String, onGranted: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val hasPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasPerm) {
+                onGranted()
+            } else {
+                pendingNotificationAction = action
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        } else {
+            onGranted()
+        }
+    }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -314,7 +353,98 @@ fun SettingsScreen(
             }
         }
 
-        // SECTION 2: Risk & Trading Defaults
+        // SECTION 2: Background Signal Alerts (15m WorkManager + Test Notification)
+        CollapsibleSettingsSection(
+            title = "Signal Alerts & Background Scanner",
+            subtitle = if (uiState.backgroundAlertsEnabled) "ACTIVE • Scans Watchlist every 15m" else "PAUSED • Enable for push alerts",
+            subtitleColor = if (uiState.backgroundAlertsEnabled) CftxColors.LongGreen else CftxColors.TextSecondary,
+            icon = Icons.Outlined.NotificationsActive,
+            iconTint = CftxColors.AccentPurpleBright,
+            expanded = alertsExpanded,
+            onToggle = { alertsExpanded = !alertsExpanded }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Background Signal Alerts (15m)",
+                        color = CftxColors.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Scans Watchlist pairs in background via WorkManager with sound, vibration & 1h duplicate suppression",
+                        color = CftxColors.TextSecondary,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = uiState.backgroundAlertsEnabled,
+                    onCheckedChange = { enable ->
+                        if (enable) {
+                            requestOrRunNotificationAction("ENABLE_BG") {
+                                viewModel.setBackgroundAlertsEnabled(context, true)
+                            }
+                        } else {
+                            viewModel.setBackgroundAlertsEnabled(context, false)
+                        }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = CftxColors.TextPrimary,
+                        checkedTrackColor = CftxColors.LongGreen,
+                        uncheckedThumbColor = CftxColors.TextSecondary,
+                        uncheckedTrackColor = CftxColors.InputSurface
+                    )
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            OutlinedButton(
+                onClick = {
+                    requestOrRunNotificationAction("SEND_TEST") {
+                        viewModel.sendTestNotification()
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(40.dp),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, CftxColors.AccentPurple.copy(alpha = 0.8f))
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.NotificationsActive,
+                    contentDescription = null,
+                    tint = CftxColors.AccentPurpleBright,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "TEST NOTIFICATION",
+                    color = CftxColors.TextPrimary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.7.sp
+                )
+            }
+
+            if (uiState.alertFeedback != null) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = uiState.alertFeedback!!,
+                    color = if (uiState.alertFeedbackIsError) CftxColors.ShortRed else CftxColors.LongGreen,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        // SECTION 3: Risk & Trading Defaults
         val risk = uiState.riskSettings
         CollapsibleSettingsSection(
             title = "Risk & Trading Defaults",

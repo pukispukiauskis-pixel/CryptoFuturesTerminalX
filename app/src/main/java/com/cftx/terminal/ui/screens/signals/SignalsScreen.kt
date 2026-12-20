@@ -5,6 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -15,21 +16,28 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Shuffle
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -42,9 +50,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,13 +63,16 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.cftx.terminal.data.api.BybitPublicWebSocket
+import com.cftx.terminal.data.api.LinearInstrument
 import com.cftx.terminal.data.api.LiveTicker
 import com.cftx.terminal.data.api.WsConnectionStatus
 import com.cftx.terminal.domain.engine.IsolatedFuturesCalculation
@@ -94,7 +107,7 @@ fun SignalsScreen(
         // 1. Top Total Equity Balance Card (no Reset button)
         BalanceOverviewCard(balance = uiState.balance)
 
-        // 2. Section Heading + Live Scan Refresh Trigger
+        // 2. Section Heading + "+ Coins" Watchlist Trigger + Live Scan Refresh Trigger
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -103,42 +116,75 @@ fun SignalsScreen(
             Text(
                 text = "“Sniper” Single-Focus View",
                 color = CftxColors.TextPrimary,
-                fontSize = 18.sp,
+                fontSize = 16.5.sp,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 0.2.sp
+                letterSpacing = 0.2.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
 
             Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(CftxColors.Card)
-                    .border(1.dp, CftxColors.Border, RoundedCornerShape(8.dp))
-                    .clickable(enabled = !uiState.isScanning) { viewModel.rescanNow() }
-                    .padding(horizontal = 9.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                if (uiState.isScanning) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(12.dp),
-                        strokeWidth = 1.6.dp,
-                        color = CftxColors.AccentPurple
-                    )
-                } else {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(CftxColors.AccentPurple.copy(alpha = 0.16f))
+                        .border(1.dp, CftxColors.AccentPurple.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                        .clickable { viewModel.openWatchlistDialog() }
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Icon(
-                        imageVector = Icons.Outlined.Refresh,
-                        contentDescription = "Rescan Now",
+                        imageVector = Icons.Outlined.Add,
+                        contentDescription = "Manage Watchlist",
                         tint = CftxColors.AccentPurpleBright,
                         modifier = Modifier.size(13.dp)
                     )
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text(
+                        text = "COINS (${uiState.watchlistSymbols.size})",
+                        color = CftxColors.TextPrimary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.4.sp
+                    )
                 }
-                Spacer(modifier = Modifier.width(5.dp))
-                Text(
-                    text = if (uiState.isScanning) "SCANNING" else "RESCAN",
-                    color = CftxColors.TextPrimary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.5.sp
-                )
+
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(CftxColors.Card)
+                        .border(1.dp, CftxColors.Border, RoundedCornerShape(8.dp))
+                        .clickable(enabled = !uiState.isScanning) { viewModel.rescanNow() }
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (uiState.isScanning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.6.dp,
+                            color = CftxColors.AccentPurple
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = "Rescan Now",
+                            tint = CftxColors.AccentPurpleBright,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (uiState.isScanning) "SCAN" else "RESCAN",
+                        color = CftxColors.TextPrimary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.4.sp
+                    )
+                }
             }
         }
 
@@ -161,12 +207,14 @@ fun SignalsScreen(
             )
         } else {
             ScanningMainnetCard(
+                watchlistSymbols = uiState.watchlistSymbols,
                 isScanning = uiState.isScanning,
                 wsStatus = uiState.wsStatus,
                 latencyMs = uiState.latencyMs,
                 liveTickers = uiState.liveTickers,
                 scanResults = uiState.scanResults,
                 lastScanError = uiState.lastScanError,
+                onManageWatchlist = viewModel::openWatchlistDialog,
                 onRescanNow = viewModel::rescanNow
             )
         }
@@ -201,16 +249,33 @@ fun SignalsScreen(
 
         Spacer(modifier = Modifier.height(4.dp))
     }
+
+    if (uiState.showWatchlistDialog) {
+        WatchlistManagerDialog(
+            watchlistSymbols = uiState.watchlistSymbols,
+            searchQuery = uiState.watchlistSearchQuery,
+            availableInstruments = uiState.availableInstruments,
+            isLoading = uiState.isLoadingInstruments,
+            errorMessage = uiState.instrumentsError,
+            onSearchChange = viewModel::onWatchlistSearchChanged,
+            onToggleSymbol = viewModel::toggleWatchlistSymbol,
+            onResetDefaults = viewModel::resetWatchlistDefaults,
+            onRetryLoad = viewModel::loadAllBybitLinearInstruments,
+            onDismiss = viewModel::dismissWatchlistDialog
+        )
+    }
 }
 
 @Composable
 private fun ScanningMainnetCard(
+    watchlistSymbols: List<String>,
     isScanning: Boolean,
     wsStatus: WsConnectionStatus,
     latencyMs: Long?,
     liveTickers: Map<String, LiveTicker>,
     scanResults: List<PairScanResult>,
     lastScanError: String?,
+    onManageWatchlist: () -> Unit,
     onRescanNow: () -> Unit
 ) {
     val scanBySymbol = scanResults.associateBy { it.symbol }
@@ -290,9 +355,9 @@ private fun ScanningMainnetCard(
         HorizontalDivider(thickness = 1.dp, color = CftxColors.Border)
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Live BTCUSDT / ETHUSDT / SOLUSDT Rows
+        // Live Dynamic Watchlist Rows
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            BybitPublicWebSocket.DEFAULT_SYMBOLS.forEach { symbol ->
+            watchlistSymbols.forEach { symbol ->
                 val ticker = liveTickers[symbol]
                 val scan = scanBySymbol[symbol]
                 LiveMarketPairRow(
@@ -322,32 +387,60 @@ private fun ScanningMainnetCard(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        Button(
-            onClick = onRescanNow,
-            enabled = !isScanning,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(44.dp),
-            shape = RoundedCornerShape(12.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = CftxColors.AccentPurple,
-                disabledContainerColor = CftxColors.InputSurface
-            )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(
-                imageVector = Icons.Outlined.Refresh,
-                contentDescription = null,
-                tint = CftxColors.TextPrimary,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = if (isScanning) "SCANNING BYBIT MAINNET..." else "RESCAN NOW",
-                color = CftxColors.TextPrimary,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 0.8.sp
-            )
+            OutlinedButton(
+                onClick = onManageWatchlist,
+                modifier = Modifier
+                    .weight(0.9f)
+                    .height(44.dp),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, CftxColors.AccentPurple.copy(alpha = 0.7f))
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Add,
+                    contentDescription = null,
+                    tint = CftxColors.AccentPurpleBright,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = "WATCHLIST",
+                    color = CftxColors.TextPrimary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+
+            Button(
+                onClick = onRescanNow,
+                enabled = !isScanning,
+                modifier = Modifier
+                    .weight(1.2f)
+                    .height(44.dp),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CftxColors.AccentPurple,
+                    disabledContainerColor = CftxColors.InputSurface
+                )
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Refresh,
+                    contentDescription = null,
+                    tint = CftxColors.TextPrimary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (isScanning) "SCANNING..." else "RESCAN NOW",
+                    color = CftxColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.6.sp
+                )
+            }
         }
     }
 }
@@ -1123,6 +1216,13 @@ private fun CoinIconBadge(baseAsset: String) {
         "BTC" -> Color(0xFFF7931A) to "₿"
         "ETH" -> Color(0xFF627EEA) to "Ξ"
         "SOL" -> Color(0xFF14F195) to "S"
+        "XRP" -> Color(0xFF00AAE4) to "X"
+        "DOGE" -> Color(0xFFC2A633) to "Ð"
+        "SUI" -> Color(0xFF4DA2FF) to "S"
+        "LINK" -> Color(0xFF375BD2) to "L"
+        "AVAX" -> Color(0xFFE84142) to "A"
+        "BNB" -> Color(0xFFF3BA2F) to "B"
+        "ADA" -> Color(0xFF0033AD) to "₳"
         else -> CftxColors.AccentPurple to baseAsset.take(1)
     }
 
@@ -1391,4 +1491,316 @@ private fun formatCountdown(totalSeconds: Int): String {
     val mins = safe / 60
     val secs = safe % 60
     return String.format(Locale.US, "%02d:%02d", mins, secs)
+}
+
+@Composable
+private fun WatchlistManagerDialog(
+    watchlistSymbols: List<String>,
+    searchQuery: String,
+    availableInstruments: List<LinearInstrument>,
+    isLoading: Boolean,
+    errorMessage: String?,
+    onSearchChange: (String) -> Unit,
+    onToggleSymbol: (String) -> Unit,
+    onResetDefaults: () -> Unit,
+    onRetryLoad: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val selectedSet = remember(watchlistSymbols) { watchlistSymbols.toSet() }
+    val filteredInstruments = remember(availableInstruments, searchQuery, selectedSet) {
+        val q = searchQuery.trim().uppercase()
+        val matched = if (q.isEmpty()) {
+            availableInstruments
+        } else {
+            availableInstruments.filter {
+                it.symbol.contains(q) || it.baseCoin.contains(q)
+            }
+        }
+        // Keep currently selected watchlist symbols on top for easy toggling
+        matched.sortedWith(
+            compareByDescending<LinearInstrument> { it.symbol in selectedSet }
+                .thenBy { it.symbol }
+        )
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(CftxColors.Card)
+                .border(1.dp, CftxColors.Border, RoundedCornerShape(18.dp))
+                .padding(16.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text(
+                        text = "MANAGE WATCHLIST",
+                        color = CftxColors.TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.7.sp
+                    )
+                    Text(
+                        text = "${watchlistSymbols.size} Bybit Linear USDT pairs active",
+                        color = CftxColors.TextSecondary,
+                        fontSize = 11.5.sp
+                    )
+                }
+
+                TextButton(onClick = onResetDefaults) {
+                    Text(
+                        text = "DEFAULTS",
+                        color = CftxColors.AccentPurpleBright,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Active Watchlist Removable Chips
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                watchlistSymbols.forEach { sym ->
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(CftxColors.AccentPurple.copy(alpha = 0.20f))
+                            .border(1.dp, CftxColors.AccentPurple.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                            .clickable(enabled = watchlistSymbols.size > 1) { onToggleSymbol(sym) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = sym.removeSuffix("USDT"),
+                            color = CftxColors.TextPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (watchlistSymbols.size > 1) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "Remove $sym",
+                                tint = CftxColors.TextSecondary,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Search Bar across all Bybit Linear USDT Perpetual pairs
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(CftxColors.InputSurface)
+                    .border(1.dp, CftxColors.Border, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Search,
+                    contentDescription = null,
+                    tint = CftxColors.TextSecondary,
+                    modifier = Modifier.size(17.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Box(modifier = Modifier.weight(1f)) {
+                    BasicTextField(
+                        value = searchQuery,
+                        onValueChange = onSearchChange,
+                        singleLine = true,
+                        textStyle = TextStyle(
+                            color = CftxColors.TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        ),
+                        cursorBrush = SolidColor(CftxColors.AccentPurple),
+                        decorationBox = { inner ->
+                            if (searchQuery.isEmpty()) {
+                                Text(
+                                    text = "Search all Bybit Linear USDT pairs…",
+                                    color = CftxColors.TextMuted,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            inner()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (searchQuery.isNotEmpty()) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = "Clear",
+                        tint = CftxColors.TextSecondary,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clickable { onSearchChange("") }
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            when {
+                isLoading -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(220.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(26.dp),
+                                strokeWidth = 2.4.dp,
+                                color = CftxColors.AccentPurple
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = "Loading active Bybit Linear USDT pairs…",
+                                color = CftxColors.TextSecondary,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+
+                errorMessage != null && availableInstruments.isEmpty() -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(180.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            color = CftxColors.ShortRed,
+                            fontSize = 12.sp
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = onRetryLoad,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, CftxColors.AccentPurple)
+                        ) {
+                            Text("RETRY", color = CftxColors.TextPrimary, fontSize = 11.5.sp)
+                        }
+                    }
+                }
+
+                else -> {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 180.dp, max = 300.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(filteredInstruments, key = { it.symbol }) { inst ->
+                            val isAdded = inst.symbol in selectedSet
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(CftxColors.InputSurface)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (isAdded) CftxColors.AccentPurple.copy(alpha = 0.7f) else CftxColors.BorderSubtle,
+                                        shape = RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable { onToggleSymbol(inst.symbol) }
+                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    CoinIconBadge(baseAsset = inst.baseCoin)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column {
+                                        Text(
+                                            text = inst.symbol,
+                                            color = CftxColors.TextPrimary,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = "Linear Perpetual • Max ${inst.maxLeverage}x",
+                                            color = CftxColors.TextMuted,
+                                            fontSize = 10.5.sp
+                                        )
+                                    }
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(
+                                            if (isAdded) CftxColors.LongGreenSurface
+                                            else CftxColors.AccentPurple.copy(alpha = 0.22f)
+                                        )
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (isAdded) CftxColors.LongGreenBorder else CftxColors.AccentPurple,
+                                            shape = RoundedCornerShape(7.dp)
+                                        )
+                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = if (isAdded) Icons.Outlined.Check else Icons.Outlined.Add,
+                                            contentDescription = null,
+                                            tint = if (isAdded) CftxColors.LongGreen else CftxColors.AccentPurpleBright,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(
+                                            text = if (isAdded) "ADDED" else "ADD",
+                                            color = if (isAdded) CftxColors.LongGreen else CftxColors.TextPrimary,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.ExtraBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Button(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(42.dp),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = CftxColors.AccentPurple)
+            ) {
+                Text(
+                    text = "DONE",
+                    color = CftxColors.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.7.sp
+                )
+            }
+        }
+    }
 }

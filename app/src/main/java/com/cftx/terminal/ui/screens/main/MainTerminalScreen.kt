@@ -75,7 +75,8 @@ fun MainTerminalScreen(
                             bybitPrivateApiClient = viewModel.bybitPrivateApiClient,
                             strategyEngine = viewModel.strategyEngine,
                             tradeJournalDao = viewModel.tradeJournalDao,
-                            riskSettingsStore = viewModel.riskSettingsStore
+                            riskSettingsStore = viewModel.riskSettingsStore,
+                            watchlistStore = viewModel.watchlistStore
                         )
                     )
                     SignalsScreen(viewModel = signalsViewModel)
@@ -107,6 +108,8 @@ fun MainTerminalScreen(
                         factory = SettingsViewModel.Factory(
                             secureVault = viewModel.secureVault,
                             riskSettingsStore = viewModel.riskSettingsStore,
+                            signalAlertStore = viewModel.signalAlertStore,
+                            signalNotificationManager = viewModel.signalNotificationManager,
                             tradeJournalDao = viewModel.tradeJournalDao,
                             bybitApiClient = viewModel.bybitApiClient,
                             updateChecker = viewModel.updateChecker,

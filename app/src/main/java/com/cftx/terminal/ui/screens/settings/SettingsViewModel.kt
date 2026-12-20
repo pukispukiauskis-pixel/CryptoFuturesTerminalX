@@ -1,5 +1,6 @@
 package com.cftx.terminal.ui.screens.settings
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -8,7 +9,10 @@ import com.cftx.terminal.data.local.BackupCodec
 import com.cftx.terminal.data.local.RiskSettings
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SecureVault
+import com.cftx.terminal.data.local.SignalAlertStore
 import com.cftx.terminal.data.local.TradeJournalDao
+import com.cftx.terminal.data.notifications.BackgroundScannerScheduler
+import com.cftx.terminal.data.notifications.SignalNotificationManager
 import com.cftx.terminal.data.update.ApkInstaller
 import com.cftx.terminal.data.update.ReleaseManifest
 import com.cftx.terminal.data.update.UpdateChecker
@@ -27,6 +31,9 @@ data class SettingsUiState(
     val mainnetReachable: Boolean = false,
     val latencyMs: Long? = null,
     val riskSettings: RiskSettings = RiskSettings(),
+    val backgroundAlertsEnabled: Boolean = false,
+    val alertFeedback: String? = null,
+    val alertFeedbackIsError: Boolean = false,
     val showApiKeysDialog: Boolean = false,
     val showDeleteKeysConfirm: Boolean = false,
     val backupFeedback: String? = null,
@@ -37,6 +44,8 @@ data class SettingsUiState(
 class SettingsViewModel(
     private val secureVault: SecureVault,
     private val riskSettingsStore: RiskSettingsStore,
+    private val signalAlertStore: SignalAlertStore,
+    private val signalNotificationManager: SignalNotificationManager,
     private val tradeJournalDao: TradeJournalDao,
     private val bybitApiClient: BybitApiClient,
     private val updateChecker: UpdateChecker,
@@ -52,7 +61,8 @@ class SettingsViewModel(
             },
             maskedApiKey = secureVault.getMaskedBybitKey(),
             biometricEnabled = secureVault.isBiometricEnabled(),
-            riskSettings = riskSettingsStore.settings.value
+            riskSettings = riskSettingsStore.settings.value,
+            backgroundAlertsEnabled = signalAlertStore.backgroundAlertsEnabled.value
         )
     )
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
@@ -140,6 +150,55 @@ class SettingsViewModel(
 
     fun setBlockUnsafeLiquidation(enabled: Boolean) {
         riskSettingsStore.updateBlockUnsafeLiquidation(enabled)
+    }
+
+    fun setBackgroundAlertsEnabled(context: Context, enabled: Boolean) {
+        signalAlertStore.setBackgroundAlertsEnabled(enabled)
+        if (enabled) {
+            signalNotificationManager.ensureChannel()
+            BackgroundScannerScheduler.schedulePeriodicScan(context)
+            _uiState.update {
+                it.copy(
+                    backgroundAlertsEnabled = true,
+                    alertFeedback = "Background 15m Watchlist scanner enabled (1h duplicate cooldown).",
+                    alertFeedbackIsError = false
+                )
+            }
+        } else {
+            BackgroundScannerScheduler.cancelPeriodicScan(context)
+            _uiState.update {
+                it.copy(
+                    backgroundAlertsEnabled = false,
+                    alertFeedback = "Background Signal Alerts paused.",
+                    alertFeedbackIsError = false
+                )
+            }
+        }
+    }
+
+    fun onNotificationPermissionDenied() {
+        signalAlertStore.setBackgroundAlertsEnabled(false)
+        _uiState.update {
+            it.copy(
+                backgroundAlertsEnabled = false,
+                alertFeedback = "Notification permission denied. Enable POST_NOTIFICATIONS in Android Settings.",
+                alertFeedbackIsError = true
+            )
+        }
+    }
+
+    fun sendTestNotification() {
+        val posted = signalNotificationManager.showTestNotification()
+        _uiState.update {
+            it.copy(
+                alertFeedback = if (posted) {
+                    "Test alert sent. Tap the notification to open Signals."
+                } else {
+                    "Notification permission required on Android 13+."
+                },
+                alertFeedbackIsError = !posted
+            )
+        }
     }
 
     /**
@@ -230,6 +289,8 @@ class SettingsViewModel(
     class Factory(
         private val secureVault: SecureVault,
         private val riskSettingsStore: RiskSettingsStore,
+        private val signalAlertStore: SignalAlertStore,
+        private val signalNotificationManager: SignalNotificationManager,
         private val tradeJournalDao: TradeJournalDao,
         private val bybitApiClient: BybitApiClient,
         private val updateChecker: UpdateChecker,
@@ -240,6 +301,8 @@ class SettingsViewModel(
             return SettingsViewModel(
                 secureVault = secureVault,
                 riskSettingsStore = riskSettingsStore,
+                signalAlertStore = signalAlertStore,
+                signalNotificationManager = signalNotificationManager,
                 tradeJournalDao = tradeJournalDao,
                 bybitApiClient = bybitApiClient,
                 updateChecker = updateChecker,

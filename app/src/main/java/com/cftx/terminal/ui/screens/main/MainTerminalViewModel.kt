@@ -10,7 +10,10 @@ import com.cftx.terminal.data.api.BybitPublicWebSocket
 import com.cftx.terminal.data.api.MarketStreamState
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SecureVault
+import com.cftx.terminal.data.local.SignalAlertStore
 import com.cftx.terminal.data.local.TradeJournalDao
+import com.cftx.terminal.data.local.WatchlistStore
+import com.cftx.terminal.data.notifications.SignalNotificationManager
 import com.cftx.terminal.data.update.ApkInstaller
 import com.cftx.terminal.data.update.ReleaseManifest
 import com.cftx.terminal.data.update.UpdateChecker
@@ -37,6 +40,9 @@ data class MainTerminalUiState(
 class MainTerminalViewModel(
     val secureVault: SecureVault,
     val riskSettingsStore: RiskSettingsStore,
+    val watchlistStore: WatchlistStore,
+    val signalAlertStore: SignalAlertStore,
+    val signalNotificationManager: SignalNotificationManager,
     val bybitApiClient: BybitApiClient,
     val bybitPrivateApiClient: BybitPrivateApiClient,
     val bybitMarketClient: BybitMarketClient,
@@ -189,6 +195,9 @@ class MainTerminalViewModel(
     class Factory(
         private val secureVault: SecureVault,
         private val riskSettingsStore: RiskSettingsStore,
+        private val watchlistStore: WatchlistStore,
+        private val signalAlertStore: SignalAlertStore,
+        private val signalNotificationManager: SignalNotificationManager,
         private val bybitApiClient: BybitApiClient,
         private val bybitPrivateApiClient: BybitPrivateApiClient,
         private val bybitMarketClient: BybitMarketClient,
@@ -203,6 +212,9 @@ class MainTerminalViewModel(
             return MainTerminalViewModel(
                 secureVault = secureVault,
                 riskSettingsStore = riskSettingsStore,
+                watchlistStore = watchlistStore,
+                signalAlertStore = signalAlertStore,
+                signalNotificationManager = signalNotificationManager,
                 bybitApiClient = bybitApiClient,
                 bybitPrivateApiClient = bybitPrivateApiClient,
                 bybitMarketClient = bybitMarketClient,
