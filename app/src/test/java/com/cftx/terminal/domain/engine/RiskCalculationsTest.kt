@@ -1,0 +1,174 @@
+package com.cftx.terminal.domain.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RiskCalculationsTest {
+
+    @Test
+    fun longPosition_10x_safeLiquidationAndExactMetrics() {
+        val input = IsolatedFuturesInput(
+            equityUsdt = 10_482.50,
+            availableBalanceUsdt = 9_210.00,
+            riskPercent = 1.0,
+            entryPrice = 90_450.00,
+            stopLossPrice = 88_640.00,
+            takeProfitPrice = 94_070.00,
+            leverage = 10,
+            direction = TradeDirection.LONG,
+            maintenanceMarginRate = 0.005
+        )
+
+        val result = RiskCalculations.evaluateIsolatedTrade(input)
+
+        // Risk = 1% of 10,482.50 = 104.825 USDT
+        assertEquals(104.825, result.riskAmountUsdt, 0.001)
+        // Stop distance = 90,450 - 88,640 = 1,810 -> Qty = 104.825 / 1,810 = 0.05791436...
+        assertEquals(0.057914, result.positionSizeBase, 0.0001)
+        // Notional = 0.05791436 * 90,450 = 5,238.354...
+        assertEquals(5_238.35, result.notionalValueUsdt, 0.05)
+        // Required margin = notional / 10 = 523.835...
+        assertEquals(523.84, result.requiredMarginUsdt, 0.05)
+        // Isolated LONG liq = 90,450 * (1 - 0.10 + 0.005) = 81,857.25
+        assertEquals(81_857.25, result.liquidationPrice, 0.01)
+        // R:R = (94,070 - 90,450) / (90,450 - 88,640) = 3,620 / 1,810 = 2.0
+        assertEquals(2.0, result.riskRewardRatio, 0.001)
+        assertTrue(result.hasValidStopLoss)
+        assertTrue(result.isLiquidationSafe)
+        assertTrue(result.hasSufficientMargin)
+        assertEquals(LiquidationSafety.SAFE_BELOW_SL, result.liquidationSafety)
+        assertTrue(result.canConfirm)
+    }
+
+    @Test
+    fun longPosition_50x_liquidationAboveStopLoss_disablesConfirm() {
+        val input = IsolatedFuturesInput(
+            equityUsdt = 10_482.50,
+            availableBalanceUsdt = 9_210.00,
+            riskPercent = 1.0,
+            entryPrice = 90_450.00,
+            stopLossPrice = 88_640.00,
+            takeProfitPrice = 94_070.00,
+            leverage = 50,
+            direction = TradeDirection.LONG,
+            maintenanceMarginRate = 0.005
+        )
+
+        val result = RiskCalculations.evaluateIsolatedTrade(input)
+
+        // Isolated LONG liq at 50x = 90,450 * (1 - 0.02 + 0.005) = 89,093.25 (> SL 88,640)
+        assertEquals(89_093.25, result.liquidationPrice, 0.01)
+        assertFalse(result.isLiquidationSafe)
+        assertEquals(LiquidationSafety.UNSAFE_LIQ_BEFORE_SL, result.liquidationSafety)
+        assertFalse(result.canConfirm)
+    }
+
+    @Test
+    fun shortPosition_10x_safeAboveStopLoss() {
+        val input = IsolatedFuturesInput(
+            equityUsdt = 10_482.50,
+            availableBalanceUsdt = 9_210.00,
+            riskPercent = 1.0,
+            entryPrice = 3_240.00,
+            stopLossPrice = 3_304.80,
+            takeProfitPrice = 3_078.00,
+            leverage = 10,
+            direction = TradeDirection.SHORT,
+            maintenanceMarginRate = 0.005
+        )
+
+        val result = RiskCalculations.evaluateIsolatedTrade(input)
+
+        // Isolated SHORT liq at 10x = 3,240 * (1 + 0.10 - 0.005) = 3,547.80 (> SL 3,304.80)
+        assertEquals(3_547.80, result.liquidationPrice, 0.01)
+        assertTrue(result.isLiquidationSafe)
+        assertEquals(LiquidationSafety.SAFE_ABOVE_SL, result.liquidationSafety)
+        assertTrue(result.canConfirm)
+        // R:R = (3240 - 3078) / (3304.8 - 3240) = 162 / 64.8 = 2.5
+        assertEquals(2.5, result.riskRewardRatio, 0.01)
+    }
+
+    @Test
+    fun shortPosition_50x_liquidationBelowStopLoss_disablesConfirm() {
+        val input = IsolatedFuturesInput(
+            equityUsdt = 10_482.50,
+            availableBalanceUsdt = 9_210.00,
+            riskPercent = 1.0,
+            entryPrice = 3_240.00,
+            stopLossPrice = 3_304.80,
+            takeProfitPrice = 3_078.00,
+            leverage = 50,
+            direction = TradeDirection.SHORT,
+            maintenanceMarginRate = 0.005
+        )
+
+        val result = RiskCalculations.evaluateIsolatedTrade(input)
+
+        // Isolated SHORT liq at 50x = 3,240 * (1 + 0.02 - 0.005) = 3,288.60 (< SL 3,304.80)
+        assertEquals(3_288.60, result.liquidationPrice, 0.01)
+        assertFalse(result.isLiquidationSafe)
+        assertEquals(LiquidationSafety.UNSAFE_LIQ_BEFORE_SL, result.liquidationSafety)
+        assertFalse(result.canConfirm)
+    }
+
+    @Test
+    fun missingStopLoss_disablesConfirm() {
+        val input = IsolatedFuturesInput(
+            equityUsdt = 10_482.50,
+            availableBalanceUsdt = 9_210.00,
+            riskPercent = 1.0,
+            entryPrice = 90_450.00,
+            stopLossPrice = null,
+            takeProfitPrice = 94_070.00,
+            leverage = 10,
+            direction = TradeDirection.LONG
+        )
+
+        val result = RiskCalculations.evaluateIsolatedTrade(input)
+
+        assertFalse(result.hasValidStopLoss)
+        assertEquals(LiquidationSafety.NO_STOP_LOSS, result.liquidationSafety)
+        assertFalse(result.canConfirm)
+    }
+
+    @Test
+    fun invertedStopLoss_forLong_disablesConfirm() {
+        val input = IsolatedFuturesInput(
+            equityUsdt = 10_482.50,
+            availableBalanceUsdt = 9_210.00,
+            riskPercent = 1.0,
+            entryPrice = 90_450.00,
+            stopLossPrice = 91_000.00, // Above entry for LONG -> invalid
+            takeProfitPrice = 94_070.00,
+            leverage = 10,
+            direction = TradeDirection.LONG
+        )
+
+        val result = RiskCalculations.evaluateIsolatedTrade(input)
+
+        assertFalse(result.hasValidStopLoss)
+        assertFalse(result.canConfirm)
+    }
+
+    @Test
+    fun insufficientAvailableMargin_atLowLeverage_disablesConfirm() {
+        val input = IsolatedFuturesInput(
+            equityUsdt = 10_482.50,
+            availableBalanceUsdt = 2_000.00,
+            riskPercent = 1.0,
+            entryPrice = 90_450.00,
+            stopLossPrice = 88_640.00,
+            takeProfitPrice = 94_070.00,
+            leverage = 1, // Required margin = ~5,238.35 > 2,000 available
+            direction = TradeDirection.LONG
+        )
+
+        val result = RiskCalculations.evaluateIsolatedTrade(input)
+
+        assertTrue(result.isLiquidationSafe)
+        assertFalse(result.hasSufficientMargin)
+        assertFalse(result.canConfirm)
+    }
+}

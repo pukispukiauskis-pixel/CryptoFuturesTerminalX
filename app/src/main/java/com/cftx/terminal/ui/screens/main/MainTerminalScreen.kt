@@ -14,12 +14,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.cftx.terminal.data.update.UpdateState
 import com.cftx.terminal.ui.components.BybitApiKeysDialog
 import com.cftx.terminal.ui.components.TerminalBottomBar
 import com.cftx.terminal.ui.components.TerminalTab
 import com.cftx.terminal.ui.components.TerminalTopBar
 import com.cftx.terminal.ui.screens.settings.SettingsScreen
+import com.cftx.terminal.ui.screens.signals.SignalsScreen
+import com.cftx.terminal.ui.screens.signals.SignalsViewModel
 import com.cftx.terminal.ui.theme.CftxColors
 import com.cftx.terminal.domain.engine.ApiKeyStatus
 
@@ -56,7 +59,10 @@ fun MainTerminalScreen(
                 .padding(innerPadding)
         ) {
             when (uiState.selectedTab) {
-                TerminalTab.SIGNALS -> SignalsPlaceholderScreen()
+                TerminalTab.SIGNALS -> {
+                    val signalsViewModel: SignalsViewModel = viewModel()
+                    SignalsScreen(viewModel = signalsViewModel)
+                }
                 TerminalTab.POSITIONS -> PositionsPlaceholderScreen()
                 TerminalTab.HISTORY -> HistoryPlaceholderScreen()
                 TerminalTab.SETTINGS -> SettingsScreen(
