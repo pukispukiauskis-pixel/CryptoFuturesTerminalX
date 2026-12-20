@@ -92,6 +92,7 @@ private fun CftxRootNav(app: CftxApplication) {
                     bybitMarketClient = app.bybitMarketClient,
                     bybitPublicWebSocket = app.bybitPublicWebSocket,
                     strategyEngine = app.strategyEngine,
+                    tradeJournalDao = app.database.tradeJournalDao(),
                     updateChecker = app.updateChecker,
                     apkInstaller = app.apkInstaller
                 )

@@ -8,6 +8,7 @@ import com.cftx.terminal.data.api.BybitMarketClient
 import com.cftx.terminal.data.api.BybitPublicWebSocket
 import com.cftx.terminal.data.api.MarketStreamState
 import com.cftx.terminal.data.local.SecureVault
+import com.cftx.terminal.data.local.TradeJournalDao
 import com.cftx.terminal.data.update.ApkInstaller
 import com.cftx.terminal.data.update.ReleaseManifest
 import com.cftx.terminal.data.update.UpdateChecker
@@ -37,6 +38,7 @@ class MainTerminalViewModel(
     val bybitMarketClient: BybitMarketClient,
     val bybitPublicWebSocket: BybitPublicWebSocket,
     val strategyEngine: StrategyEngine,
+    val tradeJournalDao: TradeJournalDao,
     private val updateChecker: UpdateChecker,
     private val apkInstaller: ApkInstaller
 ) : ViewModel() {
@@ -186,6 +188,7 @@ class MainTerminalViewModel(
         private val bybitMarketClient: BybitMarketClient,
         private val bybitPublicWebSocket: BybitPublicWebSocket,
         private val strategyEngine: StrategyEngine,
+        private val tradeJournalDao: TradeJournalDao,
         private val updateChecker: UpdateChecker,
         private val apkInstaller: ApkInstaller
     ) : ViewModelProvider.Factory {
@@ -197,6 +200,7 @@ class MainTerminalViewModel(
                 bybitMarketClient = bybitMarketClient,
                 bybitPublicWebSocket = bybitPublicWebSocket,
                 strategyEngine = strategyEngine,
+                tradeJournalDao = tradeJournalDao,
                 updateChecker = updateChecker,
                 apkInstaller = apkInstaller
             ) as T

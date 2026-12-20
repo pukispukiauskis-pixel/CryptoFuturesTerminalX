@@ -20,6 +20,8 @@ import com.cftx.terminal.ui.components.BybitApiKeysDialog
 import com.cftx.terminal.ui.components.TerminalBottomBar
 import com.cftx.terminal.ui.components.TerminalTab
 import com.cftx.terminal.ui.components.TerminalTopBar
+import com.cftx.terminal.ui.screens.positions.PositionsScreen
+import com.cftx.terminal.ui.screens.positions.PositionsViewModel
 import com.cftx.terminal.ui.screens.settings.SettingsScreen
 import com.cftx.terminal.ui.screens.signals.SignalsScreen
 import com.cftx.terminal.ui.screens.signals.SignalsViewModel
@@ -72,7 +74,19 @@ fun MainTerminalScreen(
                     )
                     SignalsScreen(viewModel = signalsViewModel)
                 }
-                TerminalTab.POSITIONS -> PositionsPlaceholderScreen()
+                TerminalTab.POSITIONS -> {
+                    val positionsViewModel: PositionsViewModel = viewModel(
+                        factory = PositionsViewModel.Factory(
+                            bybitPublicWebSocket = viewModel.bybitPublicWebSocket,
+                            bybitMarketClient = viewModel.bybitMarketClient,
+                            tradeJournalDao = viewModel.tradeJournalDao
+                        )
+                    )
+                    PositionsScreen(
+                        viewModel = positionsViewModel,
+                        onNavigateToSignals = { viewModel.selectTab(TerminalTab.SIGNALS) }
+                    )
+                }
                 TerminalTab.HISTORY -> HistoryPlaceholderScreen()
                 TerminalTab.SETTINGS -> SettingsScreen(
                     session = uiState.session,

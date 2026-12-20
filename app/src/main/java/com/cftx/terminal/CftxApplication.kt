@@ -4,6 +4,7 @@ import android.app.Application
 import com.cftx.terminal.data.api.BybitApiClient
 import com.cftx.terminal.data.api.BybitMarketClient
 import com.cftx.terminal.data.api.BybitPublicWebSocket
+import com.cftx.terminal.data.local.CftxDatabase
 import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.update.ApkInstaller
 import com.cftx.terminal.data.update.UpdateChecker
@@ -12,6 +13,9 @@ import com.cftx.terminal.domain.engine.StrategyEngine
 class CftxApplication : Application() {
 
     lateinit var secureVault: SecureVault
+        private set
+
+    lateinit var database: CftxDatabase
         private set
 
     lateinit var bybitApiClient: BybitApiClient
@@ -35,6 +39,7 @@ class CftxApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         secureVault = SecureVault(this)
+        database = CftxDatabase.getInstance(this)
         bybitApiClient = BybitApiClient()
         bybitMarketClient = BybitMarketClient()
         bybitPublicWebSocket = BybitPublicWebSocket()

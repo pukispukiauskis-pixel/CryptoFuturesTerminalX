@@ -1,0 +1,36 @@
+package com.cftx.terminal.data.local
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface TradeJournalDao {
+
+    @Query("SELECT * FROM trade_journal WHERE positionKey = :positionKey LIMIT 1")
+    fun observeJournal(positionKey: String): Flow<TradeJournalEntity?>
+
+    @Query("SELECT * FROM trade_journal WHERE positionKey = :positionKey LIMIT 1")
+    suspend fun getJournalOnce(positionKey: String): TradeJournalEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertJournal(entity: TradeJournalEntity)
+
+    @Query("SELECT * FROM positions WHERE isOpen = 1 ORDER BY openedAtMs DESC")
+    fun observeOpenPositions(): Flow<List<PositionEntity>>
+
+    @Query("SELECT * FROM positions WHERE isOpen = 0 ORDER BY closedAtMs DESC")
+    fun observeClosedPositions(): Flow<List<PositionEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPosition(position: PositionEntity)
+
+    @Update
+    suspend fun updatePosition(position: PositionEntity)
+
+    @Query("DELETE FROM positions WHERE id = :id")
+    suspend fun deletePositionById(id: String)
+}
