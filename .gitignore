@@ -1,0 +1,6 @@
+*.keystore
+*.jks
+local.properties
+*.apk
+api_keys*
+secrets*
