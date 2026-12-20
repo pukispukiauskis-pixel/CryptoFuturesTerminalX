@@ -73,6 +73,7 @@ object BackupCodec {
                 "riskSettings",
                 JSONObject().apply {
                     put("defaultRiskPercent", riskSettings.defaultRiskPercent)
+                    put("defaultLeverage", riskSettings.defaultLeverage)
                     put("maxLeverage", riskSettings.maxLeverage)
                     put("marginMode", "Isolated")
                     put("blockUnsafeLiquidation", riskSettings.blockUnsafeLiquidation)
@@ -147,9 +148,11 @@ object BackupCodec {
 
         val rsObj = root.optJSONObject("riskSettings")
         val riskSettings = if (rsObj != null) {
+            val maxLev = rsObj.optInt("maxLeverage", 20).coerceIn(1, 50)
             RiskSettings(
                 defaultRiskPercent = rsObj.optDouble("defaultRiskPercent", 1.0),
-                maxLeverage = rsObj.optInt("maxLeverage", 20),
+                defaultLeverage = rsObj.optInt("defaultLeverage", 10).coerceIn(1, maxLev),
+                maxLeverage = maxLev,
                 marginMode = "Isolated",
                 blockUnsafeLiquidation = rsObj.optBoolean("blockUnsafeLiquidation", true)
             )

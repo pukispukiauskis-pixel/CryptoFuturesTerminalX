@@ -171,4 +171,91 @@ class RiskCalculationsTest {
         assertFalse(result.hasSufficientMargin)
         assertFalse(result.canConfirm)
     }
+
+    @Test
+    fun longPosition_1x_noLiquidationAboveZeroAndNeverFalselyBlocked() {
+        val input = IsolatedFuturesInput(
+            equityUsdt = 10_482.50,
+            availableBalanceUsdt = 9_210.00,
+            riskPercent = 1.0,
+            entryPrice = 90_450.00,
+            stopLossPrice = 88_640.00,
+            takeProfitPrice = 94_070.00,
+            leverage = 1,
+            direction = TradeDirection.LONG,
+            maintenanceMarginRate = 0.005
+        )
+
+        val result = RiskCalculations.evaluateIsolatedTrade(input)
+
+        // 1x LONG: liquidation price is 0.0 (never falsely blocks order)
+        assertEquals(0.0, result.liquidationPrice, 0.001)
+        // Required margin equals full notional at 1x
+        assertEquals(result.notionalValueUsdt, result.requiredMarginUsdt, 0.01)
+        assertTrue(result.isLiquidationSafe)
+        assertEquals(LiquidationSafety.SAFE_BELOW_SL, result.liquidationSafety)
+        assertTrue(result.canConfirm)
+    }
+
+    @Test
+    fun longAndShortPositions_2x_exactLiquidationAndMarginCalculations() {
+        val long2x = RiskCalculations.evaluateIsolatedTrade(
+            IsolatedFuturesInput(
+                equityUsdt = 10_482.50,
+                availableBalanceUsdt = 9_210.00,
+                riskPercent = 1.0,
+                entryPrice = 90_450.00,
+                stopLossPrice = 88_640.00,
+                takeProfitPrice = 94_070.00,
+                leverage = 2,
+                direction = TradeDirection.LONG,
+                maintenanceMarginRate = 0.005
+            )
+        )
+        // 2x LONG liq = 90,450 * (1 - 0.5 + 0.005) = 45,677.25
+        assertEquals(45_677.25, long2x.liquidationPrice, 0.01)
+        // Required margin = notional / 2
+        assertEquals(long2x.notionalValueUsdt / 2.0, long2x.requiredMarginUsdt, 0.01)
+        assertTrue(long2x.isLiquidationSafe)
+        assertEquals(LiquidationSafety.SAFE_BELOW_SL, long2x.liquidationSafety)
+        assertTrue(long2x.canConfirm)
+
+        val short2x = RiskCalculations.evaluateIsolatedTrade(
+            IsolatedFuturesInput(
+                equityUsdt = 10_482.50,
+                availableBalanceUsdt = 9_210.00,
+                riskPercent = 1.0,
+                entryPrice = 3_240.00,
+                stopLossPrice = 3_304.80,
+                takeProfitPrice = 3_078.00,
+                leverage = 2,
+                direction = TradeDirection.SHORT,
+                maintenanceMarginRate = 0.005
+            )
+        )
+        // 2x SHORT liq = 3,240 * (1 + 0.5 - 0.005) = 4,843.80
+        assertEquals(4_843.80, short2x.liquidationPrice, 0.01)
+        assertTrue(short2x.isLiquidationSafe)
+        assertEquals(LiquidationSafety.SAFE_ABOVE_SL, short2x.liquidationSafety)
+        assertTrue(short2x.canConfirm)
+
+        val short1x = RiskCalculations.evaluateIsolatedTrade(
+            IsolatedFuturesInput(
+                equityUsdt = 10_482.50,
+                availableBalanceUsdt = 9_210.00,
+                riskPercent = 1.0,
+                entryPrice = 3_240.00,
+                stopLossPrice = 3_304.80,
+                takeProfitPrice = 3_078.00,
+                leverage = 1,
+                direction = TradeDirection.SHORT,
+                maintenanceMarginRate = 0.005
+            )
+        )
+        // 1x SHORT liq = 3,240 * (1 + 1.0 - 0.005) = 6,463.80
+        assertEquals(6_463.80, short1x.liquidationPrice, 0.01)
+        assertTrue(short1x.isLiquidationSafe)
+        assertEquals(LiquidationSafety.SAFE_ABOVE_SL, short1x.liquidationSafety)
+        assertTrue(short1x.canConfirm)
+    }
 }

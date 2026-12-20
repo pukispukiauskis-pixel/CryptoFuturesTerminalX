@@ -186,6 +186,36 @@ class BybitPrivateApiTest {
             riskSettings = strictSettings
         )
         assertNull(valid)
+
+        // 5. 1x LONG with strict liquidation guard and Max Leverage = 1x -> allowed (never falsely blocked)
+        val valid1x = BybitPrivateApiClient.validateOrderSafety(
+            direction = TradeDirection.LONG,
+            leverage = 1,
+            qtyBase = 0.05,
+            entryPrice = 90_450.0,
+            stopLossPrice = 500.0, // Even extreme wide SL must never falsely block 1x LONG
+            takeProfitPrice = 95_000.0,
+            equityUsdt = 10_000.0,
+            availableBalanceUsdt = 9_000.0,
+            riskPercent = 1.0,
+            riskSettings = strictSettings.copy(defaultLeverage = 1, maxLeverage = 1)
+        )
+        assertNull(valid1x)
+
+        // 6. 2x LONG with Max Leverage = 2x -> allowed
+        val valid2x = BybitPrivateApiClient.validateOrderSafety(
+            direction = TradeDirection.LONG,
+            leverage = 2,
+            qtyBase = 0.05,
+            entryPrice = 90_450.0,
+            stopLossPrice = 88_640.0,
+            takeProfitPrice = 94_070.0,
+            equityUsdt = 10_000.0,
+            availableBalanceUsdt = 9_000.0,
+            riskPercent = 1.0,
+            riskSettings = strictSettings.copy(defaultLeverage = 2, maxLeverage = 2)
+        )
+        assertNull(valid2x)
     }
 
     @Test

@@ -105,7 +105,8 @@ class SignalsViewModel(
         SignalsUiState(
             watchlistSymbols = watchlistStore.currentSymbols(),
             riskPercent = riskSettingsStore.settings.value.defaultRiskPercent,
-            leverage = 10.coerceAtMost(riskSettingsStore.settings.value.maxLeverage)
+            leverage = riskSettingsStore.settings.value.defaultLeverage
+                .coerceIn(1, riskSettingsStore.settings.value.maxLeverage)
         )
     )
     val uiState: StateFlow<SignalsUiState> = _uiState.asStateFlow()
@@ -185,13 +186,13 @@ class SignalsViewModel(
         viewModelScope.launch {
             riskSettingsStore.settings.collect { settings ->
                 _uiState.update { state ->
-                    val clampedLev = state.leverage.coerceAtMost(settings.maxLeverage)
+                    val targetLev = settings.defaultLeverage.coerceIn(1, settings.maxLeverage)
                     val calc = state.activeSignal?.let {
-                        compute(state.balance, it, clampedLev, settings.defaultRiskPercent)
+                        compute(state.balance, it, targetLev, settings.defaultRiskPercent)
                     }
                     state.copy(
                         riskPercent = settings.defaultRiskPercent,
-                        leverage = clampedLev,
+                        leverage = targetLev,
                         calculation = calc
                     )
                 }

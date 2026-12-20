@@ -144,6 +144,10 @@ class SettingsViewModel(
         riskSettingsStore.updateRiskPercent(riskPercent)
     }
 
+    fun setDefaultLeverage(defaultLeverage: Int) {
+        riskSettingsStore.updateDefaultLeverage(defaultLeverage)
+    }
+
     fun setMaxLeverage(maxLeverage: Int) {
         riskSettingsStore.updateMaxLeverage(maxLeverage)
     }

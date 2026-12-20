@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 data class RiskSettings(
     val defaultRiskPercent: Double = 1.0,
+    val defaultLeverage: Int = 10,
     val maxLeverage: Int = 20,
     val marginMode: String = "Isolated",
     val blockUnsafeLiquidation: Boolean = true
@@ -29,10 +30,24 @@ class RiskSettingsStore(context: Context) {
         _settings.value = _settings.value.copy(defaultRiskPercent = clamped)
     }
 
+    fun updateDefaultLeverage(defaultLeverage: Int) {
+        val currentMax = _settings.value.maxLeverage.coerceIn(MIN_LEVERAGE, MAX_LEVERAGE)
+        val clamped = defaultLeverage.coerceIn(MIN_LEVERAGE, currentMax)
+        prefs.edit().putInt(KEY_DEFAULT_LEVERAGE, clamped).apply()
+        _settings.value = _settings.value.copy(defaultLeverage = clamped)
+    }
+
     fun updateMaxLeverage(maxLeverage: Int) {
-        val clamped = maxLeverage.coerceIn(1, 50)
-        prefs.edit().putInt(KEY_MAX_LEVERAGE, clamped).apply()
-        _settings.value = _settings.value.copy(maxLeverage = clamped)
+        val clampedMax = maxLeverage.coerceIn(MIN_LEVERAGE, MAX_LEVERAGE)
+        val clampedDefault = _settings.value.defaultLeverage.coerceIn(MIN_LEVERAGE, clampedMax)
+        prefs.edit()
+            .putInt(KEY_MAX_LEVERAGE, clampedMax)
+            .putInt(KEY_DEFAULT_LEVERAGE, clampedDefault)
+            .apply()
+        _settings.value = _settings.value.copy(
+            maxLeverage = clampedMax,
+            defaultLeverage = clampedDefault
+        )
     }
 
     fun updateBlockUnsafeLiquidation(enabled: Boolean) {
@@ -42,32 +57,41 @@ class RiskSettingsStore(context: Context) {
 
     fun applyAll(newSettings: RiskSettings) {
         val clampedRisk = newSettings.defaultRiskPercent.coerceIn(0.25, 5.0)
-        val clampedLev = newSettings.maxLeverage.coerceIn(1, 50)
+        val clampedMax = newSettings.maxLeverage.coerceIn(MIN_LEVERAGE, MAX_LEVERAGE)
+        val clampedDefault = newSettings.defaultLeverage.coerceIn(MIN_LEVERAGE, clampedMax)
         prefs.edit()
             .putFloat(KEY_DEFAULT_RISK_PCT, clampedRisk.toFloat())
-            .putInt(KEY_MAX_LEVERAGE, clampedLev)
+            .putInt(KEY_DEFAULT_LEVERAGE, clampedDefault)
+            .putInt(KEY_MAX_LEVERAGE, clampedMax)
             .putBoolean(KEY_BLOCK_UNSAFE_LIQ, newSettings.blockUnsafeLiquidation)
             .apply()
         _settings.value = RiskSettings(
             defaultRiskPercent = clampedRisk,
-            maxLeverage = clampedLev,
+            defaultLeverage = clampedDefault,
+            maxLeverage = clampedMax,
             marginMode = "Isolated",
             blockUnsafeLiquidation = newSettings.blockUnsafeLiquidation
         )
     }
 
     private fun readSettings(): RiskSettings {
+        val maxLev = prefs.getInt(KEY_MAX_LEVERAGE, 20).coerceIn(MIN_LEVERAGE, MAX_LEVERAGE)
+        val defaultLev = prefs.getInt(KEY_DEFAULT_LEVERAGE, 10).coerceIn(MIN_LEVERAGE, maxLev)
         return RiskSettings(
             defaultRiskPercent = prefs.getFloat(KEY_DEFAULT_RISK_PCT, 1.0f).toDouble(),
-            maxLeverage = prefs.getInt(KEY_MAX_LEVERAGE, 20),
+            defaultLeverage = defaultLev,
+            maxLeverage = maxLev,
             marginMode = "Isolated",
             blockUnsafeLiquidation = prefs.getBoolean(KEY_BLOCK_UNSAFE_LIQ, true)
         )
     }
 
     companion object {
+        const val MIN_LEVERAGE = 1
+        const val MAX_LEVERAGE = 50
         private const val PREFS_NAME = "cftx_risk_settings"
         private const val KEY_DEFAULT_RISK_PCT = "default_risk_pct"
+        private const val KEY_DEFAULT_LEVERAGE = "default_leverage"
         private const val KEY_MAX_LEVERAGE = "max_leverage"
         private const val KEY_BLOCK_UNSAFE_LIQ = "block_unsafe_liq"
     }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -84,7 +85,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private val RISK_DEFAULTS = listOf(0.5, 1.0, 1.5, 2.0)
-private val MAX_LEVERAGE_PRESETS = listOf(5, 10, 20, 50)
+private val LEVERAGE_PRESETS = listOf(1, 2, 3, 5, 10, 20, 50)
 
 @Composable
 fun SettingsScreen(
@@ -448,7 +449,7 @@ fun SettingsScreen(
         val risk = uiState.riskSettings
         CollapsibleSettingsSection(
             title = "Risk & Trading Defaults",
-            subtitle = "Risk ${"%.1f".format(Locale.US, risk.defaultRiskPercent)}% • Max ${risk.maxLeverage}X • ${risk.marginMode}",
+            subtitle = "Risk ${"%.1f".format(Locale.US, risk.defaultRiskPercent)}% • Default ${risk.defaultLeverage}X • Max ${risk.maxLeverage}X",
             subtitleColor = CftxColors.TextSecondary,
             icon = Icons.Outlined.Tune,
             iconTint = CftxColors.AccentPurpleBright,
@@ -499,42 +500,109 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
+            // DEFAULT LEVERAGE (min = 1x, up to Max Leverage)
+            Text(
+                text = "DEFAULT LEVERAGE: ${risk.defaultLeverage}X",
+                color = CftxColors.TextPrimary,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(modifier = Modifier.height(8.dp))
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = "MAX ALLOWED LEVERAGE: ${risk.maxLeverage}X",
-                    color = CftxColors.TextPrimary,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    MAX_LEVERAGE_PRESETS.forEach { lev ->
-                        val selected = risk.maxLeverage == lev
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(
-                                    if (selected) CftxColors.AccentPurple.copy(alpha = 0.24f)
-                                    else CftxColors.InputSurface
-                                )
-                                .border(
-                                    width = 1.dp,
-                                    color = if (selected) CftxColors.AccentPurple else CftxColors.Border,
-                                    shape = RoundedCornerShape(6.dp)
-                                )
-                                .clickable { viewModel.setMaxLeverage(lev) }
-                                .padding(horizontal = 7.dp, vertical = 3.dp)
-                        ) {
-                            Text(
-                                text = "${lev}X",
-                                color = if (selected) CftxColors.TextPrimary else CftxColors.TextSecondary,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
+                LEVERAGE_PRESETS.forEach { lev ->
+                    val enabled = lev <= risk.maxLeverage
+                    val selected = risk.defaultLeverage == lev
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(
+                                when {
+                                    selected -> CftxColors.AccentPurple.copy(alpha = 0.24f)
+                                    else -> CftxColors.InputSurface
+                                }
                             )
-                        }
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) CftxColors.AccentPurple else CftxColors.Border,
+                                shape = RoundedCornerShape(6.dp)
+                            )
+                            .clickable(enabled = enabled) { viewModel.setDefaultLeverage(lev) }
+                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "${lev}X",
+                            color = when {
+                                selected -> CftxColors.TextPrimary
+                                enabled -> CftxColors.TextSecondary
+                                else -> CftxColors.TextMuted.copy(alpha = 0.45f)
+                            },
+                            fontSize = 10.5.sp,
+                            fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            if (risk.maxLeverage > 1) {
+                Slider(
+                    value = risk.defaultLeverage.toFloat(),
+                    onValueChange = { viewModel.setDefaultLeverage(it.roundToInt()) },
+                    valueRange = 1f..risk.maxLeverage.toFloat(),
+                    colors = SliderDefaults.colors(
+                        thumbColor = CftxColors.TextPrimary,
+                        activeTrackColor = CftxColors.AccentPurple,
+                        inactiveTrackColor = CftxColors.Border
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // MAX ALLOWED LEVERAGE (min = 1x, max = 50x)
+            Text(
+                text = "MAX ALLOWED LEVERAGE: ${risk.maxLeverage}X",
+                color = CftxColors.TextPrimary,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                LEVERAGE_PRESETS.forEach { lev ->
+                    val selected = risk.maxLeverage == lev
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(
+                                if (selected) CftxColors.AccentPurple.copy(alpha = 0.24f)
+                                else CftxColors.InputSurface
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) CftxColors.AccentPurple else CftxColors.Border,
+                                shape = RoundedCornerShape(6.dp)
+                            )
+                            .clickable { viewModel.setMaxLeverage(lev) }
+                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "${lev}X",
+                            color = if (selected) CftxColors.TextPrimary else CftxColors.TextSecondary,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Bold
+                        )
                     }
                 }
             }

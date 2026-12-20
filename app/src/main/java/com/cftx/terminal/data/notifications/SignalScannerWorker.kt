@@ -46,7 +46,7 @@ class SignalScannerWorker(
 
         val nowMs = System.currentTimeMillis()
         val gate = Semaphore(permits = 3)
-        val evalLeverage = 10.coerceAtMost(riskSettings.maxLeverage)
+        val evalLeverage = riskSettings.defaultLeverage.coerceIn(1, riskSettings.maxLeverage)
 
         return runCatching {
             coroutineScope {

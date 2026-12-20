@@ -87,7 +87,7 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private val LEVERAGE_PRESETS = listOf(1, 5, 10, 20, 50)
+private val LEVERAGE_PRESETS = listOf(1, 2, 3, 5, 10, 20, 50)
 
 @Composable
 fun SignalsScreen(
@@ -962,7 +962,7 @@ private fun SniperSignalCard(
         HorizontalDivider(thickness = 1.dp, color = CftxColors.Border)
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Leverage Controls: Header + Presets (1X, 5X, 10X, 20X, 50X) + Live Slider
+        // Leverage Controls: Header + Presets (1X, 2X, 3X, 5X, 10X, 20X, 50X) + Live Slider
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -990,33 +990,40 @@ private fun SniperSignalCard(
                     fontWeight = FontWeight.ExtraBold
                 )
             }
+        }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                LEVERAGE_PRESETS.forEach { preset ->
-                    val selected = leverage == preset
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(
-                                if (selected) CftxColors.AccentPurple.copy(alpha = 0.24f)
-                                else CftxColors.InputSurface
-                            )
-                            .border(
-                                width = 1.dp,
-                                color = if (selected) CftxColors.AccentPurple else CftxColors.Border,
-                                shape = RoundedCornerShape(6.dp)
-                            )
-                            .clickable { onLeverageChange(preset) }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "${preset}X",
-                            color = if (selected) CftxColors.TextPrimary else CftxColors.TextSecondary,
-                            fontSize = 11.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            LEVERAGE_PRESETS.forEach { preset ->
+                val selected = leverage == preset
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            if (selected) CftxColors.AccentPurple.copy(alpha = 0.24f)
+                            else CftxColors.InputSurface
                         )
-                    }
+                        .border(
+                            width = 1.dp,
+                            color = if (selected) CftxColors.AccentPurple else CftxColors.Border,
+                            shape = RoundedCornerShape(6.dp)
+                        )
+                        .clickable { onLeverageChange(preset) }
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "${preset}X",
+                        color = if (selected) CftxColors.TextPrimary else CftxColors.TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                    )
                 }
             }
         }

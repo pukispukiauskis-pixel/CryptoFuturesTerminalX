@@ -91,8 +91,9 @@ object RiskCalculations {
 
     /**
      * Bybit Linear Perpetual Isolated Margin Liquidation Price:
-     * - LONG:  Entry * (1 - 1/Leverage + MMR)
-     * - SHORT: Entry * (1 + 1/Leverage - MMR)
+     * - LONG 1x: 0.0 (fully collateralized spot-equivalent isolated long; never falsely liquidated above 0)
+     * - LONG >=2x: Entry * (1 - 1/Leverage + MMR)
+     * - SHORT >=1x: Entry * (1 + 1/Leverage - MMR)
      */
     fun calculateIsolatedLiquidationPrice(
         entryPrice: Double,
@@ -101,6 +102,7 @@ object RiskCalculations {
         maintenanceMarginRate: Double = BYBIT_TIER1_MMR
     ): Double {
         if (entryPrice <= 0.0 || leverage <= 0) return 0.0
+        if (direction == TradeDirection.LONG && leverage == 1) return 0.0
         val invLeverage = 1.0 / leverage.toDouble()
         return when (direction) {
             TradeDirection.LONG -> (entryPrice * (1.0 - invLeverage + maintenanceMarginRate)).coerceAtLeast(0.0)
