@@ -1,0 +1,189 @@
+package com.cftx.terminal.ui.screens.main
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.cftx.terminal.data.api.BybitApiClient
+import com.cftx.terminal.data.local.SecureVault
+import com.cftx.terminal.data.update.ApkInstaller
+import com.cftx.terminal.data.update.ReleaseManifest
+import com.cftx.terminal.data.update.UpdateChecker
+import com.cftx.terminal.data.update.UpdateState
+import com.cftx.terminal.domain.engine.ApiKeyStatus
+import com.cftx.terminal.domain.engine.TerminalSessionState
+import com.cftx.terminal.ui.components.TerminalTab
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class MainTerminalUiState(
+    val selectedTab: TerminalTab = TerminalTab.SIGNALS,
+    val session: TerminalSessionState = TerminalSessionState(),
+    val biometricEnabled: Boolean = true,
+    val showApiKeysDialog: Boolean = false,
+    val showNotificationsDialog: Boolean = false,
+    val installFeedback: String? = null
+)
+
+class MainTerminalViewModel(
+    private val secureVault: SecureVault,
+    private val bybitApiClient: BybitApiClient,
+    private val updateChecker: UpdateChecker,
+    private val apkInstaller: ApkInstaller
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(
+        MainTerminalUiState(
+            session = TerminalSessionState(
+                operatorEmail = secureVault.getOperatorEmail(),
+                apiKeyStatus = if (secureVault.hasBybitCredentials()) {
+                    ApiKeyStatus.VERIFIED_ENCRYPTED
+                } else {
+                    ApiKeyStatus.NOT_CONFIGURED
+                },
+                maskedApiKey = secureVault.getMaskedBybitKey()
+            ),
+            biometricEnabled = secureVault.isBiometricEnabled()
+        )
+    )
+    val uiState: StateFlow<MainTerminalUiState> = _uiState.asStateFlow()
+
+    val updateState: StateFlow<UpdateState> = updateChecker.state
+
+    init {
+        refreshConnectionHealth()
+        checkForAppUpdateSilently()
+    }
+
+    fun selectTab(tab: TerminalTab) {
+        _uiState.update { it.copy(selectedTab = tab) }
+    }
+
+    fun openApiKeysDialog() {
+        _uiState.update { it.copy(showApiKeysDialog = true) }
+    }
+
+    fun dismissApiKeysDialog() {
+        _uiState.update { it.copy(showApiKeysDialog = false) }
+    }
+
+    fun openNotificationsDialog() {
+        _uiState.update { it.copy(showNotificationsDialog = true) }
+    }
+
+    fun dismissNotificationsDialog() {
+        _uiState.update { it.copy(showNotificationsDialog = false) }
+    }
+
+    fun getStoredApiKeyForEdit(): String = secureVault.getBybitApiKey().orEmpty()
+
+    fun saveBybitApiKeys(apiKey: String, apiSecret: String) {
+        secureVault.saveBybitCredentials(apiKey, apiSecret)
+        _uiState.update {
+            it.copy(
+                showApiKeysDialog = false,
+                session = it.session.copy(
+                    apiKeyStatus = ApiKeyStatus.VERIFIED_ENCRYPTED,
+                    maskedApiKey = secureVault.getMaskedBybitKey()
+                )
+            )
+        }
+    }
+
+    fun clearBybitApiKeys() {
+        secureVault.clearBybitCredentials()
+        _uiState.update {
+            it.copy(
+                showApiKeysDialog = false,
+                session = it.session.copy(
+                    apiKeyStatus = ApiKeyStatus.NOT_CONFIGURED,
+                    maskedApiKey = null
+                )
+            )
+        }
+    }
+
+    fun toggleBiometricPreference(enabled: Boolean) {
+        secureVault.setBiometricEnabled(enabled)
+        _uiState.update { it.copy(biometricEnabled = enabled) }
+    }
+
+    fun checkForUpdate() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(installFeedback = null) }
+            updateChecker.checkForUpdate()
+        }
+    }
+
+    fun downloadUpdate(manifest: ReleaseManifest) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(installFeedback = null) }
+            updateChecker.downloadAndVerifyApk(manifest)
+        }
+    }
+
+    fun installVerifiedApk() {
+        val current = updateState.value
+        if (current !is UpdateState.ReadyToInstall) return
+
+        val outcome = apkInstaller.installVerifiedApk(
+            apkFile = current.apkFile,
+            expectedSha256 = current.manifest.sha256
+        )
+        val message = when (outcome) {
+            ApkInstaller.InstallOutcome.LaunchedInstaller ->
+                "SHA-256 verified. Android package installer launched."
+            ApkInstaller.InstallOutcome.PermissionSettingsOpened ->
+                "Enable 'Allow from this source' for CFT X, then tap Install again."
+            is ApkInstaller.InstallOutcome.Failed ->
+                outcome.reason
+        }
+        _uiState.update { it.copy(installFeedback = message) }
+    }
+
+    fun refreshConnectionHealth() {
+        viewModelScope.launch {
+            val health = bybitApiClient.pingMainnet()
+            _uiState.update {
+                it.copy(
+                    session = it.session.copy(
+                        mainnetReachable = health.reachable,
+                        latencyMs = health.latencyMs
+                    )
+                )
+            }
+        }
+    }
+
+    fun signOut(onSignedOut: () -> Unit) {
+        secureVault.setSessionAuthenticated(false)
+        onSignedOut()
+    }
+
+    private fun checkForAppUpdateSilently() {
+        viewModelScope.launch {
+            if (updateState.value is UpdateState.Idle) {
+                updateChecker.checkForUpdate()
+            }
+        }
+    }
+
+    class Factory(
+        private val secureVault: SecureVault,
+        private val bybitApiClient: BybitApiClient,
+        private val updateChecker: UpdateChecker,
+        private val apkInstaller: ApkInstaller
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return MainTerminalViewModel(
+                secureVault = secureVault,
+                bybitApiClient = bybitApiClient,
+                updateChecker = updateChecker,
+                apkInstaller = apkInstaller
+            ) as T
+        }
+    }
+}

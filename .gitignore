@@ -4,3 +4,15 @@ local.properties
 *.apk
 api_keys*
 secrets*
+
+# Android / Gradle build outputs
+.gradle/
+build/
+app/build/
+.idea/
+*.iml
+captures/
+.cxx/
+.kotlin/
+.navigation/
+*.hprof
