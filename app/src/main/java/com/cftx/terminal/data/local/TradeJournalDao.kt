@@ -25,8 +25,20 @@ interface TradeJournalDao {
     @Query("SELECT * FROM positions WHERE isOpen = 0 ORDER BY closedAtMs DESC")
     fun observeClosedPositions(): Flow<List<PositionEntity>>
 
+    @Query("SELECT * FROM positions ORDER BY openedAtMs DESC")
+    suspend fun getAllPositionsOnce(): List<PositionEntity>
+
+    @Query("SELECT * FROM trade_journal ORDER BY updatedAtMs DESC")
+    suspend fun getAllJournalsOnce(): List<TradeJournalEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPosition(position: PositionEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPositions(positions: List<PositionEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertJournals(journals: List<TradeJournalEntity>)
 
     @Update
     suspend fun updatePosition(position: PositionEntity)

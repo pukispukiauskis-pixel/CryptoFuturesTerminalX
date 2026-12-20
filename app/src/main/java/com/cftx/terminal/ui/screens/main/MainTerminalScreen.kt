@@ -20,9 +20,12 @@ import com.cftx.terminal.ui.components.BybitApiKeysDialog
 import com.cftx.terminal.ui.components.TerminalBottomBar
 import com.cftx.terminal.ui.components.TerminalTab
 import com.cftx.terminal.ui.components.TerminalTopBar
+import com.cftx.terminal.ui.screens.history.HistoryScreen
+import com.cftx.terminal.ui.screens.history.HistoryViewModel
 import com.cftx.terminal.ui.screens.positions.PositionsScreen
 import com.cftx.terminal.ui.screens.positions.PositionsViewModel
 import com.cftx.terminal.ui.screens.settings.SettingsScreen
+import com.cftx.terminal.ui.screens.settings.SettingsViewModel
 import com.cftx.terminal.ui.screens.signals.SignalsScreen
 import com.cftx.terminal.ui.screens.signals.SignalsViewModel
 import com.cftx.terminal.ui.theme.CftxColors
@@ -87,20 +90,30 @@ fun MainTerminalScreen(
                         onNavigateToSignals = { viewModel.selectTab(TerminalTab.SIGNALS) }
                     )
                 }
-                TerminalTab.HISTORY -> HistoryPlaceholderScreen()
-                TerminalTab.SETTINGS -> SettingsScreen(
-                    session = uiState.session,
-                    biometricEnabled = uiState.biometricEnabled,
-                    updateState = updateState,
-                    installFeedback = uiState.installFeedback,
-                    onConfigureApiKeys = viewModel::openApiKeysDialog,
-                    onToggleBiometric = viewModel::toggleBiometricPreference,
-                    onCheckForUpdate = viewModel::checkForUpdate,
-                    onDownloadUpdate = viewModel::downloadUpdate,
-                    onInstallVerifiedApk = viewModel::installVerifiedApk,
-                    onRefreshHealth = viewModel::refreshConnectionHealth,
-                    onSignOut = { viewModel.signOut(onSignedOut) }
-                )
+                TerminalTab.HISTORY -> {
+                    val historyViewModel: HistoryViewModel = viewModel(
+                        factory = HistoryViewModel.Factory(
+                            tradeJournalDao = viewModel.tradeJournalDao
+                        )
+                    )
+                    HistoryScreen(viewModel = historyViewModel)
+                }
+                TerminalTab.SETTINGS -> {
+                    val settingsViewModel: SettingsViewModel = viewModel(
+                        factory = SettingsViewModel.Factory(
+                            secureVault = viewModel.secureVault,
+                            riskSettingsStore = viewModel.riskSettingsStore,
+                            tradeJournalDao = viewModel.tradeJournalDao,
+                            bybitApiClient = viewModel.bybitApiClient,
+                            updateChecker = viewModel.updateChecker,
+                            apkInstaller = viewModel.apkInstaller
+                        )
+                    )
+                    SettingsScreen(
+                        viewModel = settingsViewModel,
+                        onSignOut = { viewModel.signOut(onSignedOut) }
+                    )
+                }
             }
         }
     }

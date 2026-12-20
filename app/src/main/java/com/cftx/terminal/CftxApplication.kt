@@ -5,6 +5,7 @@ import com.cftx.terminal.data.api.BybitApiClient
 import com.cftx.terminal.data.api.BybitMarketClient
 import com.cftx.terminal.data.api.BybitPublicWebSocket
 import com.cftx.terminal.data.local.CftxDatabase
+import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.update.ApkInstaller
 import com.cftx.terminal.data.update.UpdateChecker
@@ -13,6 +14,9 @@ import com.cftx.terminal.domain.engine.StrategyEngine
 class CftxApplication : Application() {
 
     lateinit var secureVault: SecureVault
+        private set
+
+    lateinit var riskSettingsStore: RiskSettingsStore
         private set
 
     lateinit var database: CftxDatabase
@@ -39,6 +43,7 @@ class CftxApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         secureVault = SecureVault(this)
+        riskSettingsStore = RiskSettingsStore(this)
         database = CftxDatabase.getInstance(this)
         bybitApiClient = BybitApiClient()
         bybitMarketClient = BybitMarketClient()

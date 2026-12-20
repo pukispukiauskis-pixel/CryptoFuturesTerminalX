@@ -7,6 +7,7 @@ import com.cftx.terminal.data.api.BybitApiClient
 import com.cftx.terminal.data.api.BybitMarketClient
 import com.cftx.terminal.data.api.BybitPublicWebSocket
 import com.cftx.terminal.data.api.MarketStreamState
+import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.local.TradeJournalDao
 import com.cftx.terminal.data.update.ApkInstaller
@@ -33,14 +34,15 @@ data class MainTerminalUiState(
 )
 
 class MainTerminalViewModel(
-    private val secureVault: SecureVault,
-    private val bybitApiClient: BybitApiClient,
+    val secureVault: SecureVault,
+    val riskSettingsStore: RiskSettingsStore,
+    val bybitApiClient: BybitApiClient,
     val bybitMarketClient: BybitMarketClient,
     val bybitPublicWebSocket: BybitPublicWebSocket,
     val strategyEngine: StrategyEngine,
     val tradeJournalDao: TradeJournalDao,
-    private val updateChecker: UpdateChecker,
-    private val apkInstaller: ApkInstaller
+    val updateChecker: UpdateChecker,
+    val apkInstaller: ApkInstaller
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -184,6 +186,7 @@ class MainTerminalViewModel(
 
     class Factory(
         private val secureVault: SecureVault,
+        private val riskSettingsStore: RiskSettingsStore,
         private val bybitApiClient: BybitApiClient,
         private val bybitMarketClient: BybitMarketClient,
         private val bybitPublicWebSocket: BybitPublicWebSocket,
@@ -196,6 +199,7 @@ class MainTerminalViewModel(
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return MainTerminalViewModel(
                 secureVault = secureVault,
+                riskSettingsStore = riskSettingsStore,
                 bybitApiClient = bybitApiClient,
                 bybitMarketClient = bybitMarketClient,
                 bybitPublicWebSocket = bybitPublicWebSocket,

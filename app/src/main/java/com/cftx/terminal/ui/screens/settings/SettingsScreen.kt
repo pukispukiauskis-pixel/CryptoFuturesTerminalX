@@ -1,9 +1,14 @@
 package com.cftx.terminal.ui.screens.settings
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,143 +23,203 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Logout
+import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cftx.terminal.BuildConfig
-import com.cftx.terminal.data.update.ReleaseManifest
 import com.cftx.terminal.data.update.UpdateState
 import com.cftx.terminal.domain.engine.ApiKeyStatus
-import com.cftx.terminal.domain.engine.TerminalSessionState
+import com.cftx.terminal.ui.components.BybitApiKeysDialog
 import com.cftx.terminal.ui.theme.CftxColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
+
+private val RISK_DEFAULTS = listOf(0.5, 1.0, 1.5, 2.0)
+private val MAX_LEVERAGE_PRESETS = listOf(5, 10, 20, 50)
 
 @Composable
 fun SettingsScreen(
-    session: TerminalSessionState,
-    biometricEnabled: Boolean,
-    updateState: UpdateState,
-    installFeedback: String?,
-    onConfigureApiKeys: () -> Unit,
-    onToggleBiometric: (Boolean) -> Unit,
-    onCheckForUpdate: () -> Unit,
-    onDownloadUpdate: (ReleaseManifest) -> Unit,
-    onInstallVerifiedApk: () -> Unit,
-    onRefreshHealth: () -> Unit,
+    viewModel: SettingsViewModel,
     onSignOut: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val isApiConnected = uiState.apiKeyStatus == ApiKeyStatus.VERIFIED_ENCRYPTED
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var apiExpanded by remember { mutableStateOf(true) }
+    var riskExpanded by remember { mutableStateOf(true) }
+    var backupExpanded by remember { mutableStateOf(true) }
+    var updatesExpanded by remember { mutableStateOf(true) }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                val payload = viewModel.buildJsonBackupPayload()
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(payload.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: error("Unable to open destination file.")
+                }
+            }.onSuccess {
+                viewModel.setBackupFeedback(
+                    success = true,
+                    message = "JSON backup exported (API keys excluded)."
+                )
+            }.onFailure { err ->
+                viewModel.setBackupFeedback(
+                    success = false,
+                    message = "Backup export failed: ${err.message}"
+                )
+            }
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        ?: error("Unable to read selected backup file.")
+                }
+            }.onSuccess { jsonText ->
+                viewModel.importJsonBackupPayload(jsonText)
+            }.onFailure { err ->
+                viewModel.setBackupFeedback(
+                    success = false,
+                    message = "Unable to open backup file: ${err.message}"
+                )
+            }
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(CftxColors.Background)
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
             text = "TERMINAL SETTINGS",
             color = CftxColors.TextPrimary,
-            fontSize = 16.sp,
+            fontSize = 15.sp,
             fontWeight = FontWeight.ExtraBold,
-            letterSpacing = 1.0.sp
+            letterSpacing = 0.9.sp
         )
 
-        // 1. Bybit Mainnet Connection & Encrypted API Keys Card
-        SettingsCard {
+        // SECTION 1: Bybit API & Security
+        CollapsibleSettingsSection(
+            title = "Bybit API & Security",
+            subtitle = if (isApiConnected) "CONNECTED • ${uiState.maskedApiKey ?: "AES-256"}" else "NOT CONFIGURED",
+            subtitleColor = if (isApiConnected) CftxColors.LongGreen else CftxColors.LiqOrange,
+            icon = Icons.Outlined.Key,
+            iconTint = CftxColors.LiqOrange,
+            expanded = apiExpanded,
+            onToggle = { apiExpanded = !apiExpanded }
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Outlined.Key,
-                        contentDescription = null,
-                        tint = CftxColors.LiqOrange,
-                        modifier = Modifier.size(20.dp)
+                Column {
+                    Text(
+                        text = "API Keys Status",
+                        color = CftxColors.TextSecondary,
+                        fontSize = 11.5.sp
                     )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column {
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isApiConnected) CftxColors.LongGreenSurface else CftxColors.LiqOrangeSurface)
+                            .border(
+                                width = 1.dp,
+                                color = if (isApiConnected) CftxColors.LongGreenBorder else CftxColors.LiqOrange.copy(alpha = 0.5f),
+                                shape = RoundedCornerShape(6.dp)
+                            )
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
                         Text(
-                            text = "Bybit Mainnet API Vault",
-                            color = CftxColors.TextPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        val isConfigured = session.apiKeyStatus == ApiKeyStatus.VERIFIED_ENCRYPTED
-                        Text(
-                            text = if (isConfigured) {
-                                "AES-256 Encrypted • ${session.maskedApiKey ?: "Configured"}"
-                            } else {
-                                "No Bybit API keys configured"
-                            },
-                            color = if (isConfigured) CftxColors.LongGreen else CftxColors.TextSecondary,
-                            fontSize = 12.sp
+                            text = if (isApiConnected) "CONNECTED" else "NOT CONFIGURED",
+                            color = if (isApiConnected) CftxColors.LongGreen else CftxColors.LiqOrange,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 0.6.sp
                         )
                     }
                 }
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-            HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = "Mainnet Endpoint",
-                        color = CftxColors.TextMuted,
-                        fontSize = 11.sp
-                    )
-                    Text(
-                        text = if (session.mainnetReachable) {
-                            "api.bybit.com • ${session.latencyMs ?: 0}ms"
-                        } else {
-                            "api.bybit.com • Standby"
-                        },
-                        color = CftxColors.TextPrimary,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
 
                 OutlinedButton(
-                    onClick = onRefreshHealth,
+                    onClick = viewModel::pingMainnet,
                     shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, CftxColors.Border)
+                    border = BorderStroke(1.dp, CftxColors.Border),
+                    modifier = Modifier.height(34.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Refresh,
                         contentDescription = null,
                         tint = CftxColors.TextSecondary,
-                        modifier = Modifier.size(15.dp)
+                        modifier = Modifier.size(14.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
                     Text(
-                        text = "PING",
+                        text = uiState.latencyMs?.let { "${it}ms" } ?: "PING",
                         color = CftxColors.TextPrimary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
@@ -164,26 +229,47 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            Button(
-                onClick = onConfigureApiKeys,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(42.dp),
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = CftxColors.AccentPurple)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = "MANAGE BYBIT API KEYS",
-                    color = CftxColors.TextPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.7.sp
-                )
-            }
-        }
+                Button(
+                    onClick = viewModel::openApiKeysDialog,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = CftxColors.AccentPurple)
+                ) {
+                    Text(
+                        text = if (isApiConnected) "UPDATE API KEYS" else "CONNECT API KEYS",
+                        color = CftxColors.TextPrimary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
 
-        // 2. Security & Biometrics Card
-        SettingsCard {
+                if (isApiConnected) {
+                    OutlinedButton(
+                        onClick = viewModel::requestDeleteApiKeys,
+                        modifier = Modifier.height(40.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, CftxColors.ShortRed.copy(alpha = 0.6f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = "Delete API Keys",
+                            tint = CftxColors.ShortRed,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
+            Spacer(modifier = Modifier.height(10.dp))
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -197,26 +283,27 @@ fun SettingsScreen(
                         imageVector = Icons.Outlined.Fingerprint,
                         contentDescription = null,
                         tint = CftxColors.BiometricCyan,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(20.dp)
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
                         Text(
-                            text = "Biometric Quick Unlock",
+                            text = "Biometric Login (BiometricPrompt)",
                             color = CftxColors.TextPrimary,
-                            fontSize = 14.sp,
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Require Touch ID / Face ID at terminal entry",
+                            text = "Unlock terminal with Fingerprint / Face ID",
                             color = CftxColors.TextSecondary,
-                            fontSize = 12.sp
+                            fontSize = 11.5.sp
                         )
                     }
                 }
+
                 Switch(
-                    checked = biometricEnabled,
-                    onCheckedChange = onToggleBiometric,
+                    checked = uiState.biometricEnabled,
+                    onCheckedChange = viewModel::setBiometricEnabled,
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = CftxColors.TextPrimary,
                         checkedTrackColor = CftxColors.AccentPurple,
@@ -227,45 +314,320 @@ fun SettingsScreen(
             }
         }
 
-        // 3. Built-in Direct APK Self-Updater (GitHub Releases + Mandatory SHA-256)
-        SettingsCard {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Outlined.CloudDownload,
-                    contentDescription = null,
-                    tint = CftxColors.AccentPurpleBright,
-                    modifier = Modifier.size(20.dp)
+        // SECTION 2: Risk & Trading Defaults
+        val risk = uiState.riskSettings
+        CollapsibleSettingsSection(
+            title = "Risk & Trading Defaults",
+            subtitle = "Risk ${"%.1f".format(Locale.US, risk.defaultRiskPercent)}% • Max ${risk.maxLeverage}X • ${risk.marginMode}",
+            subtitleColor = CftxColors.TextSecondary,
+            icon = Icons.Outlined.Tune,
+            iconTint = CftxColors.AccentPurpleBright,
+            expanded = riskExpanded,
+            onToggle = { riskExpanded = !riskExpanded }
+        ) {
+            Text(
+                text = "DEFAULT RISK PER TRADE",
+                color = CftxColors.TextSecondary,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.7.sp
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                RISK_DEFAULTS.forEach { preset ->
+                    val selected = kotlin.math.abs(risk.defaultRiskPercent - preset) < 0.05
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                if (selected) CftxColors.AccentPurple.copy(alpha = 0.24f)
+                                else CftxColors.InputSurface
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) CftxColors.AccentPurple else CftxColors.Border,
+                                shape = RoundedCornerShape(8.dp)
+                            )
+                            .clickable { viewModel.setDefaultRiskPercent(preset) }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "${"%.1f".format(Locale.US, preset)}%",
+                            color = if (selected) CftxColors.TextPrimary else CftxColors.TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "MAX ALLOWED LEVERAGE: ${risk.maxLeverage}X",
+                    color = CftxColors.TextPrimary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold
                 )
-                Spacer(modifier = Modifier.width(10.dp))
-                Column {
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    MAX_LEVERAGE_PRESETS.forEach { lev ->
+                        val selected = risk.maxLeverage == lev
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(
+                                    if (selected) CftxColors.AccentPurple.copy(alpha = 0.24f)
+                                    else CftxColors.InputSurface
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = if (selected) CftxColors.AccentPurple else CftxColors.Border,
+                                    shape = RoundedCornerShape(6.dp)
+                                )
+                                .clickable { viewModel.setMaxLeverage(lev) }
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = "${lev}X",
+                                color = if (selected) CftxColors.TextPrimary else CftxColors.TextSecondary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
+            Slider(
+                value = risk.maxLeverage.toFloat(),
+                onValueChange = { viewModel.setMaxLeverage(it.roundToInt()) },
+                valueRange = 1f..50f,
+                colors = SliderDefaults.colors(
+                    thumbColor = CftxColors.TextPrimary,
+                    activeTrackColor = CftxColors.AccentPurple,
+                    inactiveTrackColor = CftxColors.Border
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+            HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Default Margin Mode",
+                    color = CftxColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(CftxColors.InputSurface)
+                        .border(1.dp, CftxColors.Border, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
                     Text(
-                        text = "Built-in Terminal Updater",
-                        color = CftxColors.TextPrimary,
-                        fontSize = 14.sp,
+                        text = risk.marginMode,
+                        color = CftxColors.LongGreen,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Current build: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE}) • SHA-256 verified",
-                        color = CftxColors.TextSecondary,
-                        fontSize = 11.5.sp
                     )
                 }
             }
 
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Shield,
+                        contentDescription = null,
+                        tint = CftxColors.LongGreen,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(9.dp))
+                    Column {
+                        Text(
+                            text = "Block orders if Liquidation is closer than SL",
+                            color = CftxColors.TextPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Mandatory isolated margin liquidation guard",
+                            color = CftxColors.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = risk.blockUnsafeLiquidation,
+                    onCheckedChange = viewModel::setBlockUnsafeLiquidation,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = CftxColors.TextPrimary,
+                        checkedTrackColor = CftxColors.LongGreen,
+                        uncheckedThumbColor = CftxColors.TextSecondary,
+                        uncheckedTrackColor = CftxColors.InputSurface
+                    )
+                )
+            }
+        }
+
+        // SECTION 3: Backup & Data (Local JSON Export / Import — NEVER exports API keys)
+        CollapsibleSettingsSection(
+            title = "Backup & Data",
+            subtitle = "Local JSON trade history, journal & risk defaults",
+            subtitleColor = CftxColors.TextSecondary,
+            icon = Icons.Outlined.Backup,
+            iconTint = CftxColors.BiometricCyan,
+            expanded = backupExpanded,
+            onToggle = { backupExpanded = !backupExpanded }
+        ) {
+            Text(
+                text = "Exports and restores closed/open trade history, Journal Tags, notes, and risk defaults as a portable JSON file. Bybit API keys are NEVER exported.",
+                color = CftxColors.TextSecondary,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp
+            )
+
             Spacer(modifier = Modifier.height(12.dp))
 
-            when (updateState) {
-                UpdateState.Idle -> {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val stamp = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+                        exportBackupLauncher.launch("cftx_backup_$stamp.json")
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, CftxColors.AccentPurple)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Backup,
+                        contentDescription = null,
+                        tint = CftxColors.AccentPurpleBright,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
                     Text(
-                        text = "Checks GitHub Releases latest.json directly and verifies SHA-256 before installing.",
-                        color = CftxColors.TextSecondary,
-                        fontSize = 12.sp
+                        text = "EXPORT JSON",
+                        color = CftxColors.TextPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold
                     )
                 }
 
+                OutlinedButton(
+                    onClick = {
+                        importBackupLauncher.launch(arrayOf("application/json", "text/plain"))
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, CftxColors.Border)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.UploadFile,
+                        contentDescription = null,
+                        tint = CftxColors.BiometricCyan,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "IMPORT JSON",
+                        color = CftxColors.TextPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
+
+            if (uiState.backupFeedback != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = uiState.backupFeedback!!,
+                    color = if (uiState.backupIsError) CftxColors.ShortRed else CftxColors.LongGreen,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        // SECTION 4: App Updates (Self-Update via GitHub Releases + Mandatory SHA-256)
+        val updateSubtitle = when (val u = updateState) {
+            is UpdateState.UpToDate -> "v${BuildConfig.VERSION_NAME} • Up to date"
+            is UpdateState.UpdateAvailable -> "Update available: v${u.manifest.versionName}"
+            is UpdateState.ReadyToInstall -> "v${u.manifest.versionName} • SHA-256 verified"
+            is UpdateState.Checking -> "Checking GitHub Releases…"
+            is UpdateState.Downloading -> "Downloading ${(u.progress * 100).toInt()}%…"
+            is UpdateState.VerifyingSha256 -> "Verifying SHA-256…"
+            else -> "Current version: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})"
+        }
+        val updateSubtitleColor = when (updateState) {
+            is UpdateState.UpToDate, is UpdateState.ReadyToInstall -> CftxColors.LongGreen
+            is UpdateState.UpdateAvailable -> CftxColors.LiqOrange
+            is UpdateState.Error -> CftxColors.ShortRed
+            else -> CftxColors.TextSecondary
+        }
+
+        CollapsibleSettingsSection(
+            title = "App Updates (Self-Update)",
+            subtitle = updateSubtitle,
+            subtitleColor = updateSubtitleColor,
+            icon = Icons.Outlined.CloudDownload,
+            iconTint = CftxColors.LongGreen,
+            expanded = updatesExpanded,
+            onToggle = { updatesExpanded = !updatesExpanded }
+        ) {
+            Text(
+                text = "Installed build: v${BuildConfig.VERSION_NAME} (versionCode ${BuildConfig.VERSION_CODE})",
+                color = CftxColors.TextSecondary,
+                fontSize = 12.sp
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+
+            when (val state = updateState) {
+                UpdateState.Idle -> {
+                    Text(
+                        text = "Checks latest.json on GitHub Releases and enforces SHA-256 integrity verification before APK install.",
+                        color = CftxColors.TextSecondary,
+                        fontSize = 11.5.sp
+                    )
+                }
                 UpdateState.Checking -> {
                     Text(
-                        text = "Checking GitHub Releases manifest…",
+                        text = "Checking GitHub Releases latest.json…",
                         color = CftxColors.AccentPurpleBright,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium
@@ -274,13 +636,12 @@ fun SettingsScreen(
                     LinearProgressIndicator(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(4.dp)
+                            .height(5.dp)
                             .clip(RoundedCornerShape(50)),
                         color = CftxColors.AccentPurple,
                         trackColor = CftxColors.InputSurface
                     )
                 }
-
                 is UpdateState.UpToDate -> {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
@@ -291,32 +652,31 @@ fun SettingsScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Terminal is up to date (v${updateState.currentVersionName}).",
+                            text = "Up to date (v${state.currentVersionName})",
                             color = CftxColors.LongGreen,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
                         )
                     }
                 }
-
                 is UpdateState.UpdateAvailable -> {
                     Text(
-                        text = "New release available: v${updateState.manifest.versionName}",
+                        text = "Update available: v${state.manifest.versionName}",
                         color = CftxColors.LiqOrange,
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.ExtraBold
                     )
-                    if (updateState.manifest.releaseNotes.isNotBlank()) {
+                    if (state.manifest.releaseNotes.isNotBlank()) {
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = updateState.manifest.releaseNotes,
+                            text = state.manifest.releaseNotes,
                             color = CftxColors.TextSecondary,
-                            fontSize = 12.sp
+                            fontSize = 11.5.sp
                         )
                     }
                     Spacer(modifier = Modifier.height(10.dp))
                     Button(
-                        onClick = { onDownloadUpdate(updateState.manifest) },
+                        onClick = { viewModel.downloadAndVerifyUpdate(state.manifest) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(42.dp),
@@ -331,18 +691,17 @@ fun SettingsScreen(
                         )
                     }
                 }
-
                 is UpdateState.Downloading -> {
-                    val pct = (updateState.progress * 100).toInt()
+                    val pct = (state.progress * 100).toInt()
                     Text(
-                        text = "Downloading v${updateState.manifest.versionName}… $pct%",
+                        text = "Downloading v${state.manifest.versionName}… $pct%",
                         color = CftxColors.TextPrimary,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
+                        fontWeight = FontWeight.SemiBold
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     LinearProgressIndicator(
-                        progress = { updateState.progress },
+                        progress = { state.progress },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(6.dp)
@@ -351,7 +710,6 @@ fun SettingsScreen(
                         trackColor = CftxColors.InputSurface
                     )
                 }
-
                 is UpdateState.VerifyingSha256 -> {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
@@ -365,11 +723,10 @@ fun SettingsScreen(
                             text = "Verifying APK SHA-256 cryptographic checksum…",
                             color = CftxColors.AccentPurpleBright,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
-
                 is UpdateState.ReadyToInstall -> {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
@@ -380,15 +737,15 @@ fun SettingsScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "SHA-256 verified (${updateState.verifiedSha256.take(16)}…)",
+                            text = "SHA-256 Verified: ${state.verifiedSha256.take(18)}…",
                             color = CftxColors.LongGreen,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.Bold
                         )
                     }
                     Spacer(modifier = Modifier.height(10.dp))
                     Button(
-                        onClick = onInstallVerifiedApk,
+                        onClick = viewModel::installVerifiedUpdate,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(42.dp),
@@ -396,27 +753,26 @@ fun SettingsScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = CftxColors.LongGreen)
                     ) {
                         Text(
-                            text = "INSTALL v${updateState.manifest.versionName}",
+                            text = "INSTALL UPDATE (v${state.manifest.versionName})",
                             color = CftxColors.Background,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.ExtraBold
                         )
                     }
                 }
-
                 is UpdateState.Error -> {
                     Text(
-                        text = updateState.message,
+                        text = state.message,
                         color = CftxColors.ShortRed,
                         fontSize = 12.sp
                     )
                 }
             }
 
-            if (installFeedback != null) {
+            if (uiState.installFeedback != null) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = installFeedback,
+                    text = uiState.installFeedback!!,
                     color = CftxColors.TextSecondary,
                     fontSize = 11.5.sp
                 )
@@ -425,7 +781,7 @@ fun SettingsScreen(
             Spacer(modifier = Modifier.height(12.dp))
 
             OutlinedButton(
-                onClick = onCheckForUpdate,
+                onClick = viewModel::checkForUpdate,
                 enabled = updateState !is UpdateState.Checking &&
                     updateState !is UpdateState.Downloading &&
                     updateState !is UpdateState.VerifyingSha256,
@@ -445,7 +801,7 @@ fun SettingsScreen(
             }
         }
 
-        // 4. Sign Out
+        // Sign Out Button
         OutlinedButton(
             onClick = onSignOut,
             modifier = Modifier
@@ -469,11 +825,75 @@ fun SettingsScreen(
                 letterSpacing = 0.8.sp
             )
         }
+
+        Spacer(modifier = Modifier.height(6.dp))
+    }
+
+    if (uiState.showApiKeysDialog) {
+        BybitApiKeysDialog(
+            initialApiKey = viewModel.getStoredApiKeyForEdit(),
+            hasExistingKeys = isApiConnected,
+            onSave = viewModel::saveApiKeys,
+            onClear = viewModel::deleteApiKeys,
+            onDismiss = viewModel::dismissApiKeysDialog
+        )
+    }
+
+    if (uiState.showDeleteKeysConfirm) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissDeleteApiKeys,
+            containerColor = CftxColors.Card,
+            titleContentColor = CftxColors.TextPrimary,
+            textContentColor = CftxColors.TextSecondary,
+            title = {
+                Text(
+                    text = "Delete Bybit API Keys?",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+            },
+            text = {
+                Text(
+                    text = "This permanently removes your encrypted Bybit Mainnet API Key and Secret from this device's AndroidKeyStore vault.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = viewModel::deleteApiKeys,
+                    colors = ButtonDefaults.buttonColors(containerColor = CftxColors.ShortRed),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = "DELETE KEYS",
+                        color = CftxColors.TextPrimary,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 12.sp
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::dismissDeleteApiKeys) {
+                    Text(
+                        text = "CANCEL",
+                        color = CftxColors.TextSecondary
+                    )
+                }
+            }
+        )
     }
 }
 
 @Composable
-private fun SettingsCard(
+private fun CollapsibleSettingsSection(
+    title: String,
+    subtitle: String,
+    subtitleColor: Color,
+    icon: ImageVector,
+    iconTint: Color,
+    expanded: Boolean,
+    onToggle: () -> Unit,
     content: @Composable () -> Unit
 ) {
     Column(
@@ -482,8 +902,58 @@ private fun SettingsCard(
             .clip(RoundedCornerShape(16.dp))
             .background(CftxColors.Card)
             .border(1.dp, CftxColors.Border, RoundedCornerShape(16.dp))
-            .padding(16.dp)
     ) {
-        content()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggle)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column {
+                    Text(
+                        text = title,
+                        color = CftxColors.TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = subtitle,
+                        color = subtitleColor,
+                        fontSize = 11.5.sp
+                    )
+                }
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                contentDescription = null,
+                tint = CftxColors.TextSecondary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
+            ) {
+                HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
+                Spacer(modifier = Modifier.height(12.dp))
+                content()
+            }
+        }
     }
 }

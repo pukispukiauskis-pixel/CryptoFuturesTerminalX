@@ -88,6 +88,7 @@ private fun CftxRootNav(app: CftxApplication) {
             val mainViewModel: MainTerminalViewModel = viewModel(
                 factory = MainTerminalViewModel.Factory(
                     secureVault = app.secureVault,
+                    riskSettingsStore = app.riskSettingsStore,
                     bybitApiClient = app.bybitApiClient,
                     bybitMarketClient = app.bybitMarketClient,
                     bybitPublicWebSocket = app.bybitPublicWebSocket,
