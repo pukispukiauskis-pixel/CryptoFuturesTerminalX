@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cftx.terminal.BuildConfig
+import com.cftx.terminal.data.local.StrategyFilterMode
 import com.cftx.terminal.data.update.UpdateState
 import com.cftx.terminal.domain.engine.ApiKeyStatus
 import com.cftx.terminal.ui.components.BybitApiKeysDialog
@@ -449,13 +450,68 @@ fun SettingsScreen(
         val risk = uiState.riskSettings
         CollapsibleSettingsSection(
             title = "Risk & Trading Defaults",
-            subtitle = "Risk ${"%.1f".format(Locale.US, risk.defaultRiskPercent)}% • Default ${risk.defaultLeverage}X • Max ${risk.maxLeverage}X",
+            subtitle = "${risk.strategyMode.displayName} (${risk.strategyMode.timeframesLabel}) • Risk ${"%.1f".format(Locale.US, risk.defaultRiskPercent)}% • ${risk.defaultLeverage}X/${risk.maxLeverage}X",
             subtitleColor = CftxColors.TextSecondary,
             icon = Icons.Outlined.Tune,
             iconTint = CftxColors.AccentPurpleBright,
             expanded = riskExpanded,
             onToggle = { riskExpanded = !riskExpanded }
         ) {
+            Text(
+                text = "SIGNAL FILTER MODE",
+                color = CftxColors.TextSecondary,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.7.sp
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StrategyFilterMode.entries.forEach { mode ->
+                    val selected = risk.strategyMode == mode
+                    val desc = if (mode == StrategyFilterMode.STRICT) {
+                        "4h EMA200 + ADX>20\n1h EMA50 • R:R ≥ 1:2"
+                    } else {
+                        "1h EMA100 + ADX>15\n15m EMA21 • R:R ≥ 1:1.5"
+                    }
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (selected) CftxColors.AccentPurple.copy(alpha = 0.22f)
+                                else CftxColors.InputSurface
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) CftxColors.AccentPurple else CftxColors.Border,
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .clickable { viewModel.setStrategyMode(mode) }
+                            .padding(horizontal = 10.dp, vertical = 9.dp)
+                    ) {
+                        Text(
+                            text = "${mode.displayName.uppercase()} (${mode.timeframesLabel})",
+                            color = if (selected) CftxColors.TextPrimary else CftxColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = desc,
+                            color = if (selected) CftxColors.AccentPurpleBright else CftxColors.TextMuted,
+                            fontSize = 10.sp,
+                            lineHeight = 14.sp
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
+            Spacer(modifier = Modifier.height(12.dp))
             Text(
                 text = "DEFAULT RISK PER TRADE",
                 color = CftxColors.TextSecondary,

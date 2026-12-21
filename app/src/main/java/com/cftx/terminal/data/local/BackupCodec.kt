@@ -77,6 +77,7 @@ object BackupCodec {
                     put("maxLeverage", riskSettings.maxLeverage)
                     put("marginMode", "Isolated")
                     put("blockUnsafeLiquidation", riskSettings.blockUnsafeLiquidation)
+                    put("strategyMode", riskSettings.strategyMode.name)
                 }
             )
             put(
@@ -154,7 +155,8 @@ object BackupCodec {
                 defaultLeverage = rsObj.optInt("defaultLeverage", 10).coerceIn(1, maxLev),
                 maxLeverage = maxLev,
                 marginMode = "Isolated",
-                blockUnsafeLiquidation = rsObj.optBoolean("blockUnsafeLiquidation", true)
+                blockUnsafeLiquidation = rsObj.optBoolean("blockUnsafeLiquidation", true),
+                strategyMode = StrategyFilterMode.fromStored(rsObj.optString("strategyMode", null))
             )
         } else {
             RiskSettings()

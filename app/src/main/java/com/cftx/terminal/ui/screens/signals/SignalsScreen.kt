@@ -75,8 +75,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cftx.terminal.data.api.LinearInstrument
 import com.cftx.terminal.data.api.LiveTicker
 import com.cftx.terminal.data.api.WsConnectionStatus
+import com.cftx.terminal.data.local.StrategyFilterMode
 import com.cftx.terminal.domain.engine.IsolatedFuturesCalculation
 import com.cftx.terminal.domain.engine.LiquidationSafety
+import com.cftx.terminal.domain.engine.ManualSlBasis
 import com.cftx.terminal.domain.engine.PairScanResult
 import com.cftx.terminal.domain.engine.TradeDirection
 import com.cftx.terminal.domain.engine.TrendBias
@@ -88,6 +90,8 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private val LEVERAGE_PRESETS = listOf(1, 2, 3, 5, 10, 20, 50)
+private val MANUAL_RR_PRESETS = listOf(1.5, 2.0, 2.5)
+private val RISK_PERCENT_PRESETS = listOf(0.5, 1.0, 1.5, 2.0)
 
 @Composable
 fun SignalsScreen(
@@ -188,7 +192,13 @@ fun SignalsScreen(
             }
         }
 
-        // 3. Either Active Strategy Signal Card OR Live Mainnet Scanning Telemetry Card
+        // Filter Mode Switcher: Strict (1h/4h) vs Balanced (15m/1h)
+        FilterModeToggleRow(
+            selectedMode = uiState.strategyMode,
+            onSelectMode = viewModel::selectStrategyMode
+        )
+
+        // 3. Either Active Strategy/Manual Signal Card OR Live Mainnet Scanning Telemetry Card
         val activeSignal = uiState.activeSignal
         val calculation = uiState.calculation
         if (activeSignal != null && calculation != null) {
@@ -199,21 +209,29 @@ fun SignalsScreen(
                 remainingSeconds = uiState.remainingSeconds,
                 leverage = uiState.leverage,
                 riskPercent = uiState.riskPercent,
+                manualSlBasis = uiState.manualSlBasis,
+                manualTargetRr = uiState.manualTargetRr,
                 calculation = calculation,
                 onLeverageChange = viewModel::onLeverageChanged,
                 onCycleRiskPercent = viewModel::cycleRiskPercent,
+                onSelectRiskPercent = viewModel::setRiskPercent,
+                onManualDirectionChange = viewModel::setManualDirection,
+                onManualSlBasisChange = viewModel::setManualSlBasis,
+                onManualTargetRrChange = viewModel::setManualTargetRr,
                 onReject = viewModel::rejectCurrentSignal,
                 onConfirm = viewModel::confirmCurrentSignal
             )
         } else {
             ScanningMainnetCard(
                 watchlistSymbols = uiState.watchlistSymbols,
+                strategyMode = uiState.strategyMode,
                 isScanning = uiState.isScanning,
                 wsStatus = uiState.wsStatus,
                 latencyMs = uiState.latencyMs,
                 liveTickers = uiState.liveTickers,
                 scanResults = uiState.scanResults,
                 lastScanError = uiState.lastScanError,
+                onCoinClick = viewModel::openManualTrade,
                 onManageWatchlist = viewModel::openWatchlistDialog,
                 onRescanNow = viewModel::rescanNow
             )
@@ -267,14 +285,68 @@ fun SignalsScreen(
 }
 
 @Composable
+private fun FilterModeToggleRow(
+    selectedMode: StrategyFilterMode,
+    onSelectMode: (StrategyFilterMode) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(CftxColors.Card)
+            .border(1.dp, CftxColors.Border, RoundedCornerShape(12.dp))
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        StrategyFilterMode.entries.forEach { mode ->
+            val selected = mode == selectedMode
+            val subtitle = if (mode == StrategyFilterMode.STRICT) "1h / 4h • R:R ≥ 1:2" else "15m / 1h • R:R ≥ 1:1.5"
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(
+                        if (selected) CftxColors.AccentPurple.copy(alpha = 0.24f)
+                        else Color.Transparent
+                    )
+                    .border(
+                        width = if (selected) 1.dp else 0.dp,
+                        color = if (selected) CftxColors.AccentPurple else Color.Transparent,
+                        shape = RoundedCornerShape(9.dp)
+                    )
+                    .clickable { onSelectMode(mode) }
+                    .padding(vertical = 7.dp, horizontal = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = mode.displayName.uppercase(),
+                    color = if (selected) CftxColors.TextPrimary else CftxColors.TextSecondary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.6.sp
+                )
+                Text(
+                    text = subtitle,
+                    color = if (selected) CftxColors.AccentPurpleBright else CftxColors.TextMuted,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ScanningMainnetCard(
     watchlistSymbols: List<String>,
+    strategyMode: StrategyFilterMode,
     isScanning: Boolean,
     wsStatus: WsConnectionStatus,
     latencyMs: Long?,
     liveTickers: Map<String, LiveTicker>,
     scanResults: List<PairScanResult>,
     lastScanError: String?,
+    onCoinClick: (String) -> Unit,
     onManageWatchlist: () -> Unit,
     onRescanNow: () -> Unit
 ) {
@@ -329,14 +401,14 @@ private fun ScanningMainnetCard(
                 Spacer(modifier = Modifier.width(10.dp))
                 Column {
                     Text(
-                        text = "Scanning Bybit Mainnet (1h / 4h)...",
+                        text = "Scanning Bybit Mainnet (${strategyMode.timeframesLabel})...",
                         color = CftxColors.TextPrimary,
                         fontSize = 14.5.sp,
                         fontWeight = FontWeight.Bold
                     )
                     val feedSummary = when (wsStatus) {
                         WsConnectionStatus.CONNECTED ->
-                            "Trend + Pullback v1.0 • Live WS ${latencyMs?.let { "${it}ms" } ?: ""}".trim()
+                            "${strategyMode.displayName} Filter • Live WS ${latencyMs?.let { "${it}ms" } ?: ""} • Tap any coin for Manual Trade".trim()
                         WsConnectionStatus.CONNECTING ->
                             "Connecting to Bybit Linear Public WebSocket…"
                         WsConnectionStatus.DISCONNECTED ->
@@ -355,15 +427,17 @@ private fun ScanningMainnetCard(
         HorizontalDivider(thickness = 1.dp, color = CftxColors.Border)
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Live Dynamic Watchlist Rows
+        // Live Dynamic Watchlist Rows (tap any coin to open Manual Trade entry)
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             watchlistSymbols.forEach { symbol ->
                 val ticker = liveTickers[symbol]
                 val scan = scanBySymbol[symbol]
                 LiveMarketPairRow(
                     symbol = symbol,
+                    strategyMode = strategyMode,
                     ticker = ticker,
-                    scanResult = scan
+                    scanResult = scan,
+                    onClick = { onCoinClick(symbol) }
                 )
             }
         }
@@ -377,8 +451,13 @@ private fun ScanningMainnetCard(
             )
         } else {
             Spacer(modifier = Modifier.height(12.dp))
+            val filterDescription = if (strategyMode == StrategyFilterMode.STRICT) {
+                "Strict filter active: 4h EMA(200) + ADX(14) > 20, 1h EMA(50) pullback, R:R ≥ 1:2.0. Tap any coin above for Manual Trade."
+            } else {
+                "Balanced filter active: 1h EMA(100) + ADX(14) > 15, 15m EMA(21) pullback, RSI 35–65, R:R ≥ 1:1.5. Tap any coin above for Manual Trade."
+            }
             Text(
-                text = "Strict filter active: 4h EMA(200) + ADX(14) > 20, 1h EMA(50) pullback, RSI(14) cooldown, R:R ≥ 1:2.0 & safe isolated liquidation.",
+                text = filterDescription,
                 color = CftxColors.TextMuted,
                 fontSize = 11.sp,
                 lineHeight = 16.sp
@@ -448,17 +527,22 @@ private fun ScanningMainnetCard(
 @Composable
 private fun LiveMarketPairRow(
     symbol: String,
+    strategyMode: StrategyFilterMode,
     ticker: LiveTicker?,
-    scanResult: PairScanResult?
+    scanResult: PairScanResult?,
+    onClick: () -> Unit
 ) {
     val baseAsset = symbol.removeSuffix("USDT")
     val displayPrice = ticker?.lastPrice ?: scanResult?.lastClose1h
     val trend = scanResult?.trend4h ?: TrendBias.NEUTRAL
+    val trendPrefix = if (strategyMode == StrategyFilterMode.STRICT) "4H" else "1H"
+    val entryTf = if (strategyMode == StrategyFilterMode.STRICT) "1h" else "15m"
+    val trendTf = if (strategyMode == StrategyFilterMode.STRICT) "4h" else "1h"
 
     val (trendLabel, trendFg, trendBg) = when (trend) {
-        TrendBias.BULLISH -> Triple("4H BULLISH", CftxColors.LongGreen, CftxColors.LongGreenSurface)
-        TrendBias.BEARISH -> Triple("4H BEARISH", CftxColors.ShortRed, CftxColors.ShortRedSurface)
-        TrendBias.NEUTRAL -> Triple("4H NEUTRAL", CftxColors.TextSecondary, CftxColors.InputSurface)
+        TrendBias.BULLISH -> Triple("$trendPrefix BULLISH", CftxColors.LongGreen, CftxColors.LongGreenSurface)
+        TrendBias.BEARISH -> Triple("$trendPrefix BEARISH", CftxColors.ShortRed, CftxColors.ShortRedSurface)
+        TrendBias.NEUTRAL -> Triple("$trendPrefix NEUTRAL", CftxColors.TextSecondary, CftxColors.InputSurface)
     }
 
     Column(
@@ -467,6 +551,7 @@ private fun LiveMarketPairRow(
             .clip(RoundedCornerShape(12.dp))
             .background(CftxColors.InputSurface)
             .border(1.dp, CftxColors.BorderSubtle, RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
         Row(
@@ -537,7 +622,7 @@ private fun LiveMarketPairRow(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "ADX(4h): ${"%.1f".format(Locale.US, scanResult.adx4h)}  •  RSI(1h): ${"%.1f".format(Locale.US, scanResult.rsi14_1h)}",
+                    text = "ADX($trendTf): ${"%.1f".format(Locale.US, scanResult.adx4h)}  •  RSI($entryTf): ${"%.1f".format(Locale.US, scanResult.rsi14_1h)}",
                     color = CftxColors.TextSecondary,
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.Medium
@@ -672,9 +757,15 @@ private fun SniperSignalCard(
     remainingSeconds: Int,
     leverage: Int,
     riskPercent: Double,
+    manualSlBasis: ManualSlBasis,
+    manualTargetRr: Double,
     calculation: IsolatedFuturesCalculation,
     onLeverageChange: (Int) -> Unit,
     onCycleRiskPercent: () -> Unit,
+    onSelectRiskPercent: (Double) -> Unit,
+    onManualDirectionChange: (TradeDirection) -> Unit,
+    onManualSlBasisChange: (ManualSlBasis) -> Unit,
+    onManualTargetRrChange: (Double) -> Unit,
     onReject: () -> Unit,
     onConfirm: () -> Unit
 ) {
@@ -764,13 +855,166 @@ private fun SniperSignalCard(
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        val timerColor = if (remainingSeconds <= 60) CftxColors.LiqOrange else CftxColors.TextSecondary
+        val timerColor = if (!signal.isManual && remainingSeconds <= 60) CftxColors.LiqOrange else CftxColors.TextSecondary
         Text(
-            text = "${signal.strategyName}  •  Expires: ${formatCountdown(remainingSeconds)}",
-            color = timerColor,
+            text = if (signal.isManual) {
+                "MANUAL TRADE  •  Isolated Futures Entry"
+            } else {
+                "${signal.strategyName}  •  Expires: ${formatCountdown(remainingSeconds)}"
+            },
+            color = if (signal.isManual) CftxColors.AccentPurpleBright else timerColor,
             fontSize = 12.5.sp,
-            fontWeight = FontWeight.Medium
+            fontWeight = FontWeight.SemiBold
         )
+
+        // Manual Trade Controls: LONG/SHORT + SL Basis (ATR / Fixed %) + R:R (1:1.5 / 1:2.0 / 1:2.5) + Risk %
+        if (signal.isManual) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TradeDirection.entries.forEach { dir ->
+                    val active = signal.direction == dir
+                    val activeBg = if (dir == TradeDirection.LONG) CftxColors.LongGreen else CftxColors.ShortRed
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (active) activeBg else CftxColors.InputSurface)
+                            .border(
+                                width = 1.dp,
+                                color = if (active) activeBg else CftxColors.Border,
+                                shape = RoundedCornerShape(9.dp)
+                            )
+                            .clickable { onManualDirectionChange(dir) }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = dir.name,
+                            color = when {
+                                active && dir == TradeDirection.LONG -> CftxColors.Background
+                                active -> CftxColors.TextPrimary
+                                else -> CftxColors.TextSecondary
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 0.8.sp
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // SL Basis (ATR 1.5x / 1.5% / 2.0% / 3.0%)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "SL:",
+                    color = CftxColors.TextSecondary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                ManualSlBasis.entries.forEach { basis ->
+                    val sel = manualSlBasis == basis
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (sel) CftxColors.ShortRedSurface else CftxColors.InputSurface)
+                            .border(
+                                1.dp,
+                                if (sel) CftxColors.ShortRed else CftxColors.Border,
+                                RoundedCornerShape(6.dp)
+                            )
+                            .clickable { onManualSlBasisChange(basis) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = basis.label,
+                            color = if (sel) CftxColors.TextPrimary else CftxColors.TextSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Target R:R (1:1.5 / 1:2.0 / 1:2.5) + Risk % selector
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "TP R:R:",
+                    color = CftxColors.TextSecondary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                MANUAL_RR_PRESETS.forEach { rr ->
+                    val sel = abs(manualTargetRr - rr) < 0.05
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (sel) CftxColors.LongGreenSurface else CftxColors.InputSurface)
+                            .border(
+                                1.dp,
+                                if (sel) CftxColors.LongGreen else CftxColors.Border,
+                                RoundedCornerShape(6.dp)
+                            )
+                            .clickable { onManualTargetRrChange(rr) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "1:${"%.1f".format(Locale.US, rr)}",
+                            color = if (sel) CftxColors.LongGreen else CftxColors.TextSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "RISK:",
+                    color = CftxColors.TextSecondary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                RISK_PERCENT_PRESETS.forEach { r ->
+                    val sel = abs(riskPercent - r) < 0.05
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (sel) CftxColors.AccentPurple.copy(alpha = 0.24f) else CftxColors.InputSurface)
+                            .border(
+                                1.dp,
+                                if (sel) CftxColors.AccentPurple else CftxColors.Border,
+                                RoundedCornerShape(6.dp)
+                            )
+                            .clickable { onSelectRiskPercent(r) }
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "${"%.1f".format(Locale.US, r)}%",
+                            color = if (sel) CftxColors.TextPrimary else CftxColors.TextSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
 
         Spacer(modifier = Modifier.height(12.dp))
         HorizontalDivider(thickness = 1.dp, color = CftxColors.Border)
@@ -1175,7 +1419,7 @@ private fun SniperSignalCard(
                 )
             ) {
                 Text(
-                    text = "REJECT",
+                    text = if (signal.isManual) "BACK" else "REJECT",
                     color = CftxColors.TextPrimary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,

@@ -10,6 +10,7 @@ import com.cftx.terminal.data.local.RiskSettings
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.local.SignalAlertStore
+import com.cftx.terminal.data.local.StrategyFilterMode
 import com.cftx.terminal.data.local.TradeJournalDao
 import com.cftx.terminal.data.notifications.BackgroundScannerScheduler
 import com.cftx.terminal.data.notifications.SignalNotificationManager
@@ -154,6 +155,10 @@ class SettingsViewModel(
 
     fun setBlockUnsafeLiquidation(enabled: Boolean) {
         riskSettingsStore.updateBlockUnsafeLiquidation(enabled)
+    }
+
+    fun setStrategyMode(mode: StrategyFilterMode) {
+        riskSettingsStore.updateStrategyMode(mode)
     }
 
     fun setBackgroundAlertsEnabled(context: Context, enabled: Boolean) {

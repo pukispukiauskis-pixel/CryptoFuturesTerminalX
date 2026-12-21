@@ -26,6 +26,7 @@ data class LinearInstrument(
 )
 
 enum class KlineInterval(val bybitCode: String, val durationMs: Long) {
+    M15("15", 15L * 60L * 1_000L),
     H1("60", 60L * 60L * 1_000L),
     H4("240", 4L * 60L * 60L * 1_000L)
 }

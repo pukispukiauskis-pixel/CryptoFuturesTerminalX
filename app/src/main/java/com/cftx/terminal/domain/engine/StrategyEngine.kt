@@ -1,6 +1,7 @@
 package com.cftx.terminal.domain.engine
 
 import com.cftx.terminal.data.api.Candle
+import com.cftx.terminal.data.local.StrategyFilterMode
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -8,6 +9,13 @@ enum class TrendBias {
     BULLISH,
     BEARISH,
     NEUTRAL
+}
+
+enum class ManualSlBasis(val label: String, val fixedPercent: Double?) {
+    ATR("ATR 1.5x", null),
+    FIXED_1_5("1.5%", 1.5),
+    FIXED_2_0("2.0%", 2.0),
+    FIXED_3_0("3.0%", 3.0)
 }
 
 data class StrategySignal(
@@ -40,15 +48,21 @@ data class PairScanResult(
     val rsi14_1h: Double,
     val atr14_1h: Double,
     val signal: StrategySignal?,
-    val statusNote: String
+    val statusNote: String,
+    val filterMode: StrategyFilterMode = StrategyFilterMode.STRICT
 )
 
 /**
- * Internal "Trend + Pullback" v1.0 Strategy Engine operating on Bybit V5 4h + 1h linear klines.
- * Pure Kotlin indicators: EMA(50), EMA(200), RSI(14), ATR(14), ADX(14).
+ * Internal "Trend + Pullback" Strategy Engine operating on Bybit V5 linear klines.
+ * Supports two modes:
+ * - STRICT:   4h EMA(200) + ADX(14) > 20, 1h EMA(50) pullback, RSI 40-50/50-60, R:R >= 1:2.0
+ * - BALANCED: 1h EMA(100) + ADX(14) > 15, 15m EMA(21) pullback, RSI 35-65, R:R >= 1:1.5
  */
 class StrategyEngine {
 
+    /**
+     * Evaluates a pair using the default STRICT (1h / 4h) filter rules.
+     */
     fun evaluatePair(
         symbol: String,
         candles1h: List<Candle>,
@@ -60,13 +74,65 @@ class StrategyEngine {
         minRiskReward: Double = MIN_PRIMARY_RR,
         nowMs: Long = System.currentTimeMillis()
     ): PairScanResult {
+        return evaluatePairWithMode(
+            symbol = symbol,
+            entryCandles = candles1h,
+            trendCandles = candles4h,
+            mode = StrategyFilterMode.STRICT,
+            equityUsdt = equityUsdt,
+            availableBalanceUsdt = availableBalanceUsdt,
+            riskPercent = riskPercent,
+            leverage = leverage,
+            minRiskRewardOverride = minRiskReward,
+            nowMs = nowMs
+        )
+    }
+
+    /**
+     * Evaluates a pair under either STRICT (1h entry / 4h trend) or BALANCED (15m entry / 1h trend).
+     */
+    fun evaluatePairWithMode(
+        symbol: String,
+        entryCandles: List<Candle>,
+        trendCandles: List<Candle>,
+        mode: StrategyFilterMode,
+        equityUsdt: Double = 10_482.50,
+        availableBalanceUsdt: Double = 9_210.00,
+        riskPercent: Double = 1.0,
+        leverage: Int = 10,
+        minRiskRewardOverride: Double? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): PairScanResult {
         val baseAsset = symbol.removeSuffix("USDT")
 
-        if (candles4h.size < EMA_4H_PERIOD || candles1h.size < MIN_1H_CANDLES) {
+        val trendEmaPeriod = when (mode) {
+            StrategyFilterMode.STRICT -> EMA_4H_PERIOD
+            StrategyFilterMode.BALANCED -> BALANCED_TREND_EMA_PERIOD
+        }
+        val entryEmaPeriod = when (mode) {
+            StrategyFilterMode.STRICT -> EMA_1H_PERIOD
+            StrategyFilterMode.BALANCED -> BALANCED_ENTRY_EMA_PERIOD
+        }
+        val minEntryCandles = when (mode) {
+            StrategyFilterMode.STRICT -> MIN_1H_CANDLES
+            StrategyFilterMode.BALANCED -> BALANCED_MIN_ENTRY_CANDLES
+        }
+        val minAdx = when (mode) {
+            StrategyFilterMode.STRICT -> MIN_ADX_TREND
+            StrategyFilterMode.BALANCED -> BALANCED_MIN_ADX_TREND
+        }
+        val minRr = minRiskRewardOverride ?: when (mode) {
+            StrategyFilterMode.STRICT -> MIN_PRIMARY_RR
+            StrategyFilterMode.BALANCED -> BALANCED_MIN_RR
+        }
+        val trendTfLabel = if (mode == StrategyFilterMode.STRICT) "4h" else "1h"
+        val entryTfLabel = if (mode == StrategyFilterMode.STRICT) "1h" else "15m"
+
+        if (trendCandles.size < trendEmaPeriod || entryCandles.size < minEntryCandles) {
             return PairScanResult(
                 symbol = symbol,
                 baseAsset = baseAsset,
-                lastClose1h = candles1h.lastOrNull()?.close ?: 0.0,
+                lastClose1h = entryCandles.lastOrNull()?.close ?: 0.0,
                 trend4h = TrendBias.NEUTRAL,
                 adx4h = 0.0,
                 ema200_4h = 0.0,
@@ -74,132 +140,144 @@ class StrategyEngine {
                 rsi14_1h = 0.0,
                 atr14_1h = 0.0,
                 signal = null,
-                statusNote = "Insufficient candle history (need 200x 4h, 60x 1h)"
+                statusNote = "Insufficient candle history (need ${trendEmaPeriod}x $trendTfLabel, ${minEntryCandles}x $entryTfLabel)",
+                filterMode = mode
             )
         }
 
-        // 4h Trend Filter: EMA(200) + ADX(14) > 20
-        val closes4h = candles4h.map { it.close }
-        val ema200Series4h = calculateEma(closes4h, EMA_4H_PERIOD)
-        val adxSeries4h = calculateAdx(candles4h, INDICATOR_PERIOD)
+        // Trend Filter: EMA(200)+ADX>20 on 4h (STRICT) OR EMA(100)+ADX>15 on 1h (BALANCED)
+        val trendCloses = trendCandles.map { it.close }
+        val trendEmaSeries = calculateEma(trendCloses, trendEmaPeriod)
+        val trendAdxSeries = calculateAdx(trendCandles, INDICATOR_PERIOD)
 
-        val lastClose4h = closes4h.last()
-        val ema200_4h = ema200Series4h.last()
-        val adx4h = adxSeries4h.last()
+        val lastTrendClose = trendCloses.last()
+        val trendEma = trendEmaSeries.last()
+        val trendAdx = trendAdxSeries.last()
 
-        val trend4h = when {
-            ema200_4h.isNaN() || adx4h.isNaN() -> TrendBias.NEUTRAL
-            adx4h > MIN_ADX_TREND && lastClose4h > ema200_4h -> TrendBias.BULLISH
-            adx4h > MIN_ADX_TREND && lastClose4h < ema200_4h -> TrendBias.BEARISH
+        val trendBias = when {
+            trendEma.isNaN() || trendAdx.isNaN() -> TrendBias.NEUTRAL
+            trendAdx > minAdx && lastTrendClose > trendEma -> TrendBias.BULLISH
+            trendAdx > minAdx && lastTrendClose < trendEma -> TrendBias.BEARISH
             else -> TrendBias.NEUTRAL
         }
 
-        // 1h Entry Indicators: EMA(50), RSI(14), ATR(14)
-        val closes1h = candles1h.map { it.close }
-        val ema50Series1h = calculateEma(closes1h, EMA_1H_PERIOD)
-        val rsiSeries1h = calculateRsi(closes1h, INDICATOR_PERIOD)
-        val atrSeries1h = calculateAtr(candles1h, INDICATOR_PERIOD)
+        // Entry Indicators: EMA(50)/EMA(21), RSI(14), ATR(14)
+        val entryCloses = entryCandles.map { it.close }
+        val entryEmaSeries = calculateEma(entryCloses, entryEmaPeriod)
+        val entryRsiSeries = calculateRsi(entryCloses, INDICATOR_PERIOD)
+        val entryAtrSeries = calculateAtr(entryCandles, INDICATOR_PERIOD)
 
-        val signalCandle = candles1h.last()
-        val prevCandle = candles1h[candles1h.lastIndex - 1]
-        val ema50_1h = ema50Series1h.last()
-        val rsi14_1h = rsiSeries1h.last()
-        val atr14_1h = atrSeries1h.last()
+        val signalCandle = entryCandles.last()
+        val prevCandle = entryCandles[entryCandles.lastIndex - 1]
+        val entryEma = entryEmaSeries.last()
+        val entryRsi = entryRsiSeries.last()
+        val entryAtr = entryAtrSeries.last()
 
-        if (ema50_1h.isNaN() || rsi14_1h.isNaN() || atr14_1h.isNaN() || atr14_1h <= 0.0) {
+        if (entryEma.isNaN() || entryRsi.isNaN() || entryAtr.isNaN() || entryAtr <= 0.0) {
             return PairScanResult(
                 symbol = symbol,
                 baseAsset = baseAsset,
                 lastClose1h = signalCandle.close,
-                trend4h = trend4h,
-                adx4h = adx4h.safeValue(),
-                ema200_4h = ema200_4h.safeValue(),
-                ema50_1h = ema50_1h.safeValue(),
-                rsi14_1h = rsi14_1h.safeValue(),
-                atr14_1h = atr14_1h.safeValue(),
+                trend4h = trendBias,
+                adx4h = trendAdx.safeValue(),
+                ema200_4h = trendEma.safeValue(),
+                ema50_1h = entryEma.safeValue(),
+                rsi14_1h = entryRsi.safeValue(),
+                atr14_1h = entryAtr.safeValue(),
                 signal = null,
-                statusNote = "Warming up indicators"
+                statusNote = "Warming up indicators",
+                filterMode = mode
             )
         }
 
-        if (trend4h == TrendBias.NEUTRAL) {
+        if (trendBias == TrendBias.NEUTRAL) {
             return PairScanResult(
                 symbol = symbol,
                 baseAsset = baseAsset,
                 lastClose1h = signalCandle.close,
-                trend4h = trend4h,
-                adx4h = adx4h,
-                ema200_4h = ema200_4h,
-                ema50_1h = ema50_1h,
-                rsi14_1h = rsi14_1h,
-                atr14_1h = atr14_1h,
+                trend4h = trendBias,
+                adx4h = trendAdx,
+                ema200_4h = trendEma,
+                ema50_1h = entryEma,
+                rsi14_1h = entryRsi,
+                atr14_1h = entryAtr,
                 signal = null,
-                statusNote = "4h ADX ${"%.1f".format(adx4h)} ≤ 20 (ranging)"
+                statusNote = "$trendTfLabel ADX ${"%.1f".format(trendAdx)} ≤ ${minAdx.toInt()} (ranging)",
+                filterMode = mode
             )
         }
 
-        val direction = if (trend4h == TrendBias.BULLISH) TradeDirection.LONG else TradeDirection.SHORT
+        val direction = if (trendBias == TrendBias.BULLISH) TradeDirection.LONG else TradeDirection.SHORT
 
-        // 1h Pullback to EMA(50) zone + RSI(14) cooldown + Bounce candle in trend direction
-        val pullbackZoneUpper = ema50_1h + (PULLBACK_UPPER_ATR_MULT * atr14_1h)
-        val pullbackZoneLower = ema50_1h - (PULLBACK_LOWER_ATR_MULT * atr14_1h)
+        val upperMult = if (mode == StrategyFilterMode.STRICT) PULLBACK_UPPER_ATR_MULT else BALANCED_PULLBACK_UPPER_ATR_MULT
+        val lowerMult = PULLBACK_LOWER_ATR_MULT
 
-        val touchedEma50Zone = when (direction) {
+        val touchedEmaZone = when (direction) {
             TradeDirection.LONG -> {
-                val currTouch = signalCandle.low <= pullbackZoneUpper && signalCandle.low >= pullbackZoneLower
-                val prevTouch = prevCandle.low <= pullbackZoneUpper && prevCandle.low >= pullbackZoneLower
+                val upper = entryEma + (upperMult * entryAtr)
+                val lower = entryEma - (lowerMult * entryAtr)
+                val currTouch = signalCandle.low <= upper && signalCandle.low >= lower
+                val prevTouch = prevCandle.low <= upper && prevCandle.low >= lower
                 currTouch || prevTouch
             }
             TradeDirection.SHORT -> {
-                val shortLower = ema50_1h - (PULLBACK_UPPER_ATR_MULT * atr14_1h)
-                val shortUpper = ema50_1h + (PULLBACK_LOWER_ATR_MULT * atr14_1h)
-                val currTouch = signalCandle.high >= shortLower && signalCandle.high <= shortUpper
-                val prevTouch = prevCandle.high >= shortLower && prevCandle.high <= shortUpper
+                val lower = entryEma - (upperMult * entryAtr)
+                val upper = entryEma + (lowerMult * entryAtr)
+                val currTouch = signalCandle.high >= lower && signalCandle.high <= upper
+                val prevTouch = prevCandle.high >= lower && prevCandle.high <= upper
                 currTouch || prevTouch
             }
         }
 
-        if (!touchedEma50Zone) {
+        if (!touchedEmaZone) {
             return PairScanResult(
                 symbol = symbol,
                 baseAsset = baseAsset,
                 lastClose1h = signalCandle.close,
-                trend4h = trend4h,
-                adx4h = adx4h,
-                ema200_4h = ema200_4h,
-                ema50_1h = ema50_1h,
-                rsi14_1h = rsi14_1h,
-                atr14_1h = atr14_1h,
+                trend4h = trendBias,
+                adx4h = trendAdx,
+                ema200_4h = trendEma,
+                ema50_1h = entryEma,
+                rsi14_1h = entryRsi,
+                atr14_1h = entryAtr,
                 signal = null,
-                statusNote = "Waiting for 1h pullback to EMA(50)"
+                statusNote = "Waiting for $entryTfLabel pullback to EMA($entryEmaPeriod)",
+                filterMode = mode
             )
         }
 
-        val rsiInCooldown = when (direction) {
-            TradeDirection.LONG -> rsi14_1h in LONG_RSI_MIN..LONG_RSI_MAX
-            TradeDirection.SHORT -> rsi14_1h in SHORT_RSI_MIN..SHORT_RSI_MAX
+        val rsiInZone = when (mode) {
+            StrategyFilterMode.STRICT -> when (direction) {
+                TradeDirection.LONG -> entryRsi in LONG_RSI_MIN..LONG_RSI_MAX
+                TradeDirection.SHORT -> entryRsi in SHORT_RSI_MIN..SHORT_RSI_MAX
+            }
+            StrategyFilterMode.BALANCED -> entryRsi in BALANCED_RSI_MIN..BALANCED_RSI_MAX
         }
 
-        if (!rsiInCooldown) {
-            val expectedBand = if (direction == TradeDirection.LONG) "40–50" else "50–60"
+        if (!rsiInZone) {
+            val expectedBand = when (mode) {
+                StrategyFilterMode.STRICT -> if (direction == TradeDirection.LONG) "40–50" else "50–60"
+                StrategyFilterMode.BALANCED -> "35–65"
+            }
             return PairScanResult(
                 symbol = symbol,
                 baseAsset = baseAsset,
                 lastClose1h = signalCandle.close,
-                trend4h = trend4h,
-                adx4h = adx4h,
-                ema200_4h = ema200_4h,
-                ema50_1h = ema50_1h,
-                rsi14_1h = rsi14_1h,
-                atr14_1h = atr14_1h,
+                trend4h = trendBias,
+                adx4h = trendAdx,
+                ema200_4h = trendEma,
+                ema50_1h = entryEma,
+                rsi14_1h = entryRsi,
+                atr14_1h = entryAtr,
                 signal = null,
-                statusNote = "1h RSI ${"%.1f".format(rsi14_1h)} outside $expectedBand zone"
+                statusNote = "$entryTfLabel RSI ${"%.1f".format(entryRsi)} outside $expectedBand zone",
+                filterMode = mode
             )
         }
 
         val bounceConfirmed = when (direction) {
-            TradeDirection.LONG -> signalCandle.close > signalCandle.open && signalCandle.close >= ema50_1h
-            TradeDirection.SHORT -> signalCandle.close < signalCandle.open && signalCandle.close <= ema50_1h
+            TradeDirection.LONG -> signalCandle.close > signalCandle.open && signalCandle.close >= entryEma
+            TradeDirection.SHORT -> signalCandle.close < signalCandle.open && signalCandle.close <= entryEma
         }
 
         if (!bounceConfirmed) {
@@ -207,53 +285,63 @@ class StrategyEngine {
                 symbol = symbol,
                 baseAsset = baseAsset,
                 lastClose1h = signalCandle.close,
-                trend4h = trend4h,
-                adx4h = adx4h,
-                ema200_4h = ema200_4h,
-                ema50_1h = ema50_1h,
-                rsi14_1h = rsi14_1h,
-                atr14_1h = atr14_1h,
+                trend4h = trendBias,
+                adx4h = trendAdx,
+                ema200_4h = trendEma,
+                ema50_1h = entryEma,
+                rsi14_1h = entryRsi,
+                atr14_1h = entryAtr,
                 signal = null,
-                statusNote = "Awaiting ${direction.name} bounce close vs EMA(50)"
+                statusNote = "Awaiting ${direction.name} bounce close vs EMA($entryEmaPeriod)",
+                filterMode = mode
             )
         }
 
-        // Compute SL (1.5 * ATR) and Multi-TP (1:1.5, 1:2.5, 1:4.0)
+        // Compute SL (1.5 * ATR) and Multi-TP
         val entryPrice = signalCandle.close
-        val slDistance = SL_ATR_MULT * atr14_1h
+        val slDistance = SL_ATR_MULT * entryAtr
+        val tp1Mult = TP1_RR
+        val tp2Mult = if (mode == StrategyFilterMode.STRICT) TP2_RR else BALANCED_TP2_RR
+        val tp3Mult = if (mode == StrategyFilterMode.STRICT) TP3_RR else BALANCED_TP3_RR
+
         val stopLossPrice = when (direction) {
             TradeDirection.LONG -> entryPrice - slDistance
             TradeDirection.SHORT -> entryPrice + slDistance
         }
         val tp1Price = when (direction) {
-            TradeDirection.LONG -> entryPrice + slDistance * TP1_RR
-            TradeDirection.SHORT -> entryPrice - slDistance * TP1_RR
+            TradeDirection.LONG -> entryPrice + slDistance * tp1Mult
+            TradeDirection.SHORT -> entryPrice - slDistance * tp1Mult
         }
         val tp2Price = when (direction) {
-            TradeDirection.LONG -> entryPrice + slDistance * TP2_RR
-            TradeDirection.SHORT -> entryPrice - slDistance * TP2_RR
+            TradeDirection.LONG -> entryPrice + slDistance * tp2Mult
+            TradeDirection.SHORT -> entryPrice - slDistance * tp2Mult
         }
         val tp3Price = when (direction) {
-            TradeDirection.LONG -> entryPrice + slDistance * TP3_RR
-            TradeDirection.SHORT -> entryPrice - slDistance * TP3_RR
+            TradeDirection.LONG -> entryPrice + slDistance * tp3Mult
+            TradeDirection.SHORT -> entryPrice - slDistance * tp3Mult
         }
 
-        val primaryRr = RiskCalculations.calculateRiskRewardRatio(entryPrice, stopLossPrice, tp2Price)
-        if (primaryRr < minRiskReward) {
+        val primaryTarget = if (mode == StrategyFilterMode.STRICT) tp2Price else tp1Price
+        val primaryRr = RiskCalculations.calculateRiskRewardRatio(entryPrice, stopLossPrice, primaryTarget)
+        if (primaryRr < minRr) {
             return PairScanResult(
                 symbol = symbol,
                 baseAsset = baseAsset,
                 lastClose1h = signalCandle.close,
-                trend4h = trend4h,
-                adx4h = adx4h,
-                ema200_4h = ema200_4h,
-                ema50_1h = ema50_1h,
-                rsi14_1h = rsi14_1h,
-                atr14_1h = atr14_1h,
+                trend4h = trendBias,
+                adx4h = trendAdx,
+                ema200_4h = trendEma,
+                ema50_1h = entryEma,
+                rsi14_1h = entryRsi,
+                atr14_1h = entryAtr,
                 signal = null,
-                statusNote = "Rejected: R:R ${"%.2f".format(primaryRr)} < 1:2.0"
+                statusNote = "Rejected: R:R ${"%.2f".format(primaryRr)} < 1:${"%.1f".format(minRr)}",
+                filterMode = mode
             )
         }
+
+        val headlineTp = tp2Price
+        val headlineRr = RiskCalculations.calculateRiskRewardRatio(entryPrice, stopLossPrice, headlineTp)
 
         val riskCheck = RiskCalculations.evaluateIsolatedTrade(
             IsolatedFuturesInput(
@@ -262,7 +350,7 @@ class StrategyEngine {
                 riskPercent = riskPercent,
                 entryPrice = entryPrice,
                 stopLossPrice = stopLossPrice,
-                takeProfitPrice = tp2Price,
+                takeProfitPrice = headlineTp,
                 leverage = leverage,
                 direction = direction
             )
@@ -273,33 +361,39 @@ class StrategyEngine {
                 symbol = symbol,
                 baseAsset = baseAsset,
                 lastClose1h = signalCandle.close,
-                trend4h = trend4h,
-                adx4h = adx4h,
-                ema200_4h = ema200_4h,
-                ema50_1h = ema50_1h,
-                rsi14_1h = rsi14_1h,
-                atr14_1h = atr14_1h,
+                trend4h = trendBias,
+                adx4h = trendAdx,
+                ema200_4h = trendEma,
+                ema50_1h = entryEma,
+                rsi14_1h = entryRsi,
+                atr14_1h = entryAtr,
                 signal = null,
-                statusNote = "Rejected: unsafe isolated liquidation at ${leverage}X"
+                statusNote = "Rejected: unsafe isolated liquidation at ${leverage}X",
+                filterMode = mode
             )
+        }
+
+        val strategyLabel = when (mode) {
+            StrategyFilterMode.STRICT -> "Trend + Pullback (1h / 4h)"
+            StrategyFilterMode.BALANCED -> "Balanced Pullback (15m / 1h)"
         }
 
         val signal = StrategySignal(
             symbol = symbol,
             baseAsset = baseAsset,
             direction = direction,
-            strategyName = "Trend + Pullback (1h / 4h)",
+            strategyName = strategyLabel,
             entryPrice = entryPrice,
             stopLossPrice = stopLossPrice,
             tp1Price = tp1Price,
             tp2Price = tp2Price,
             tp3Price = tp3Price,
-            atr14 = atr14_1h,
-            rsi14 = rsi14_1h,
-            adx4h = adx4h,
-            ema50_1h = ema50_1h,
-            ema200_4h = ema200_4h,
-            primaryRiskReward = primaryRr,
+            atr14 = entryAtr,
+            rsi14 = entryRsi,
+            adx4h = trendAdx,
+            ema50_1h = entryEma,
+            ema200_4h = trendEma,
+            primaryRiskReward = headlineRr,
             generatedAtMs = nowMs
         )
 
@@ -307,14 +401,15 @@ class StrategyEngine {
             symbol = symbol,
             baseAsset = baseAsset,
             lastClose1h = signalCandle.close,
-            trend4h = trend4h,
-            adx4h = adx4h,
-            ema200_4h = ema200_4h,
-            ema50_1h = ema50_1h,
-            rsi14_1h = rsi14_1h,
-            atr14_1h = atr14_1h,
+            trend4h = trendBias,
+            adx4h = trendAdx,
+            ema200_4h = trendEma,
+            ema50_1h = entryEma,
+            rsi14_1h = entryRsi,
+            atr14_1h = entryAtr,
             signal = signal,
-            statusNote = "SIGNAL ACTIVE: ${direction.name} • R:R 1:${"%.1f".format(primaryRr)}"
+            statusNote = "SIGNAL ACTIVE: ${direction.name} • R:R 1:${"%.1f".format(headlineRr)}",
+            filterMode = mode
         )
     }
 
@@ -326,6 +421,17 @@ class StrategyEngine {
         const val INDICATOR_PERIOD = 14
         const val MIN_1H_CANDLES = 60
         const val MIN_ADX_TREND = 20.0
+
+        const val BALANCED_TREND_EMA_PERIOD = 100
+        const val BALANCED_ENTRY_EMA_PERIOD = 21
+        const val BALANCED_MIN_ENTRY_CANDLES = 35
+        const val BALANCED_MIN_ADX_TREND = 15.0
+        const val BALANCED_RSI_MIN = 35.0
+        const val BALANCED_RSI_MAX = 65.0
+        const val BALANCED_PULLBACK_UPPER_ATR_MULT = 0.65
+        const val BALANCED_MIN_RR = 1.5
+        const val BALANCED_TP2_RR = 2.0
+        const val BALANCED_TP3_RR = 3.0
 
         const val LONG_RSI_MIN = 40.0
         const val LONG_RSI_MAX = 50.0
@@ -340,6 +446,49 @@ class StrategyEngine {
         const val TP2_RR = 2.5
         const val TP3_RR = 4.0
         const val MIN_PRIMARY_RR = 2.0
+
+        /**
+         * Calculates automatic Stop-Loss (ATR-based or fixed %) and Multi-TP levels for Manual Trade entry.
+         */
+        fun buildManualTradeLevels(
+            entryPrice: Double,
+            direction: TradeDirection,
+            atr14: Double?,
+            slBasis: ManualSlBasis,
+            targetRr: Double
+        ): ManualTradeLevels {
+            val safeEntry = entryPrice.coerceAtLeast(0.0001)
+            val slDistance = when (slBasis) {
+                ManualSlBasis.ATR -> {
+                    val validAtr = atr14?.takeIf { it > 0.0 && !it.isNaN() }
+                    if (validAtr != null) SL_ATR_MULT * validAtr else safeEntry * 0.02
+                }
+                else -> {
+                    val pct = slBasis.fixedPercent ?: 2.0
+                    safeEntry * (pct / 100.0)
+                }
+            }.coerceAtLeast(safeEntry * 0.002)
+
+            val rr = targetRr.coerceIn(1.5, 4.0)
+            val tp1Mult = minOf(1.5, rr)
+            val tp2Mult = rr
+            val tp3Mult = maxOf(rr + 1.0, 3.0)
+
+            return when (direction) {
+                TradeDirection.LONG -> ManualTradeLevels(
+                    stopLossPrice = (safeEntry - slDistance).coerceAtLeast(safeEntry * 0.05),
+                    tp1Price = safeEntry + slDistance * tp1Mult,
+                    tp2Price = safeEntry + slDistance * tp2Mult,
+                    tp3Price = safeEntry + slDistance * tp3Mult
+                )
+                TradeDirection.SHORT -> ManualTradeLevels(
+                    stopLossPrice = safeEntry + slDistance,
+                    tp1Price = (safeEntry - slDistance * tp1Mult).coerceAtLeast(safeEntry * 0.05),
+                    tp2Price = (safeEntry - slDistance * tp2Mult).coerceAtLeast(safeEntry * 0.05),
+                    tp3Price = (safeEntry - slDistance * tp3Mult).coerceAtLeast(safeEntry * 0.05)
+                )
+            }
+        }
 
         /**
          * Exponential Moving Average seeded with SMA of the first [period] values.
@@ -509,3 +658,10 @@ class StrategyEngine {
         }
     }
 }
+
+data class ManualTradeLevels(
+    val stopLossPrice: Double,
+    val tp1Price: Double,
+    val tp2Price: Double,
+    val tp3Price: Double
+)

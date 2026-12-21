@@ -5,12 +5,24 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+enum class StrategyFilterMode(val displayName: String, val timeframesLabel: String) {
+    STRICT("Strict", "1h / 4h"),
+    BALANCED("Balanced", "15m / 1h");
+
+    companion object {
+        fun fromStored(raw: String?): StrategyFilterMode {
+            return entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: STRICT
+        }
+    }
+}
+
 data class RiskSettings(
     val defaultRiskPercent: Double = 1.0,
     val defaultLeverage: Int = 10,
     val maxLeverage: Int = 20,
     val marginMode: String = "Isolated",
-    val blockUnsafeLiquidation: Boolean = true
+    val blockUnsafeLiquidation: Boolean = true,
+    val strategyMode: StrategyFilterMode = StrategyFilterMode.STRICT
 )
 
 /**
@@ -55,6 +67,11 @@ class RiskSettingsStore(context: Context) {
         _settings.value = _settings.value.copy(blockUnsafeLiquidation = enabled)
     }
 
+    fun updateStrategyMode(mode: StrategyFilterMode) {
+        prefs.edit().putString(KEY_STRATEGY_MODE, mode.name).apply()
+        _settings.value = _settings.value.copy(strategyMode = mode)
+    }
+
     fun applyAll(newSettings: RiskSettings) {
         val clampedRisk = newSettings.defaultRiskPercent.coerceIn(0.25, 5.0)
         val clampedMax = newSettings.maxLeverage.coerceIn(MIN_LEVERAGE, MAX_LEVERAGE)
@@ -64,25 +81,29 @@ class RiskSettingsStore(context: Context) {
             .putInt(KEY_DEFAULT_LEVERAGE, clampedDefault)
             .putInt(KEY_MAX_LEVERAGE, clampedMax)
             .putBoolean(KEY_BLOCK_UNSAFE_LIQ, newSettings.blockUnsafeLiquidation)
+            .putString(KEY_STRATEGY_MODE, newSettings.strategyMode.name)
             .apply()
         _settings.value = RiskSettings(
             defaultRiskPercent = clampedRisk,
             defaultLeverage = clampedDefault,
             maxLeverage = clampedMax,
             marginMode = "Isolated",
-            blockUnsafeLiquidation = newSettings.blockUnsafeLiquidation
+            blockUnsafeLiquidation = newSettings.blockUnsafeLiquidation,
+            strategyMode = newSettings.strategyMode
         )
     }
 
     private fun readSettings(): RiskSettings {
         val maxLev = prefs.getInt(KEY_MAX_LEVERAGE, 20).coerceIn(MIN_LEVERAGE, MAX_LEVERAGE)
         val defaultLev = prefs.getInt(KEY_DEFAULT_LEVERAGE, 10).coerceIn(MIN_LEVERAGE, maxLev)
+        val mode = StrategyFilterMode.fromStored(prefs.getString(KEY_STRATEGY_MODE, null))
         return RiskSettings(
             defaultRiskPercent = prefs.getFloat(KEY_DEFAULT_RISK_PCT, 1.0f).toDouble(),
             defaultLeverage = defaultLev,
             maxLeverage = maxLev,
             marginMode = "Isolated",
-            blockUnsafeLiquidation = prefs.getBoolean(KEY_BLOCK_UNSAFE_LIQ, true)
+            blockUnsafeLiquidation = prefs.getBoolean(KEY_BLOCK_UNSAFE_LIQ, true),
+            strategyMode = mode
         )
     }
 
@@ -94,5 +115,6 @@ class RiskSettingsStore(context: Context) {
         private const val KEY_DEFAULT_LEVERAGE = "default_leverage"
         private const val KEY_MAX_LEVERAGE = "max_leverage"
         private const val KEY_BLOCK_UNSAFE_LIQ = "block_unsafe_liq"
+        private const val KEY_STRATEGY_MODE = "strategy_filter_mode"
     }
 }

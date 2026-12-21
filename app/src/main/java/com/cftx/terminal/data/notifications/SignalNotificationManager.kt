@@ -60,7 +60,7 @@ class SignalNotificationManager(private val context: Context) {
         if (!hasNotificationPermission()) return false
         ensureChannel()
 
-        val title = "${signal.symbol} ${signal.direction.name} Signal (1h / 4h)"
+        val title = "${signal.symbol} ${signal.direction.name} • ${signal.strategyName}"
         val summary = "Entry: $${fmt(signal.entryPrice)} | SL: $${fmt(signal.stopLossPrice)} | TP: $${fmt(signal.tp2Price)} | R:R 1:${"%.1f".format(Locale.US, signal.primaryRiskReward)}"
         val expanded = buildString {
             appendLine("Entry: $${fmt(signal.entryPrice)}")

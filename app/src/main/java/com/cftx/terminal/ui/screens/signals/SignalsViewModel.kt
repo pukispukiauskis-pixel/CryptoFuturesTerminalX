@@ -14,15 +14,18 @@ import com.cftx.terminal.data.api.LiveTicker
 import com.cftx.terminal.data.api.WsConnectionStatus
 import com.cftx.terminal.data.local.PositionEntity
 import com.cftx.terminal.data.local.RiskSettingsStore
+import com.cftx.terminal.data.local.StrategyFilterMode
 import com.cftx.terminal.data.local.TradeJournalDao
 import com.cftx.terminal.data.local.WatchlistStore
 import com.cftx.terminal.domain.engine.IsolatedFuturesCalculation
 import com.cftx.terminal.domain.engine.IsolatedFuturesInput
+import com.cftx.terminal.domain.engine.ManualSlBasis
 import com.cftx.terminal.domain.engine.PairScanResult
 import com.cftx.terminal.domain.engine.RiskCalculations
 import com.cftx.terminal.domain.engine.StrategyEngine
 import com.cftx.terminal.domain.engine.StrategySignal
 import com.cftx.terminal.domain.engine.TradeDirection
+import com.cftx.terminal.domain.engine.TrendBias
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -58,7 +61,8 @@ data class SniperSignal(
     val tp2Price: Double,
     val tp3Price: Double,
     val expiresInSeconds: Int,
-    val maintenanceMarginRate: Double = RiskCalculations.BYBIT_TIER1_MMR
+    val maintenanceMarginRate: Double = RiskCalculations.BYBIT_TIER1_MMR,
+    val isManual: Boolean = false
 )
 
 data class SignalsUiState(
@@ -67,6 +71,7 @@ data class SignalsUiState(
     val latencyMs: Long? = null,
     val liveTickers: Map<String, LiveTicker> = emptyMap(),
     val watchlistSymbols: List<String> = emptyList(),
+    val strategyMode: StrategyFilterMode = StrategyFilterMode.STRICT,
     val showWatchlistDialog: Boolean = false,
     val watchlistSearchQuery: String = "",
     val availableInstruments: List<LinearInstrument> = emptyList(),
@@ -81,6 +86,8 @@ data class SignalsUiState(
     val remainingSeconds: Int = 0,
     val leverage: Int = 10,
     val riskPercent: Double = 1.0,
+    val manualSlBasis: ManualSlBasis = ManualSlBasis.ATR,
+    val manualTargetRr: Double = 2.0,
     val calculation: IsolatedFuturesCalculation? = null,
     val actionBanner: String? = null,
     val actionBannerIsError: Boolean = false
@@ -104,6 +111,7 @@ class SignalsViewModel(
     private val _uiState = MutableStateFlow(
         SignalsUiState(
             watchlistSymbols = watchlistStore.currentSymbols(),
+            strategyMode = riskSettingsStore.settings.value.strategyMode,
             riskPercent = riskSettingsStore.settings.value.defaultRiskPercent,
             leverage = riskSettingsStore.settings.value.defaultLeverage
                 .coerceIn(1, riskSettingsStore.settings.value.maxLeverage)
@@ -133,6 +141,133 @@ class SignalsViewModel(
                 }
             }
         }
+    }
+
+    fun selectStrategyMode(mode: StrategyFilterMode) {
+        if (riskSettingsStore.settings.value.strategyMode == mode) return
+        riskSettingsStore.updateStrategyMode(mode)
+    }
+
+    fun openManualTrade(symbol: String) {
+        val state = _uiState.value
+        val scan = state.scanResults.firstOrNull { it.symbol == symbol }
+        val livePrice = state.liveTickers[symbol]?.lastPrice
+            ?: scan?.lastClose1h?.takeIf { it > 0.0 }
+            ?: return
+
+        val initialDirection = when (scan?.trend4h) {
+            TrendBias.BEARISH -> TradeDirection.SHORT
+            else -> TradeDirection.LONG
+        }
+        val manualSignal = buildManualSignal(
+            symbol = symbol,
+            entryPrice = livePrice,
+            direction = initialDirection,
+            atr14 = scan?.atr14_1h,
+            slBasis = state.manualSlBasis,
+            targetRr = state.manualTargetRr
+        )
+        _uiState.update { current ->
+            current.copy(
+                activeSignal = manualSignal,
+                remainingSeconds = 0,
+                calculation = compute(current.balance, manualSignal, current.leverage, current.riskPercent),
+                actionBanner = null
+            )
+        }
+    }
+
+    fun setManualDirection(direction: TradeDirection) {
+        updateActiveManualTrade(direction = direction)
+    }
+
+    fun setManualSlBasis(slBasis: ManualSlBasis) {
+        updateActiveManualTrade(slBasis = slBasis)
+    }
+
+    fun setManualTargetRr(targetRr: Double) {
+        updateActiveManualTrade(targetRr = targetRr)
+    }
+
+    fun closeManualTrade() {
+        val nextAuto = detectedSignals.firstOrNull()
+        _uiState.update { state ->
+            val calc = nextAuto?.let { compute(state.balance, it, state.leverage, state.riskPercent) }
+            state.copy(
+                activeSignal = nextAuto,
+                activeSignalCount = detectedSignals.size,
+                remainingSeconds = nextAuto?.expiresInSeconds ?: 0,
+                calculation = calc,
+                actionBanner = null
+            )
+        }
+    }
+
+    private fun updateActiveManualTrade(
+        direction: TradeDirection? = null,
+        slBasis: ManualSlBasis? = null,
+        targetRr: Double? = null
+    ) {
+        val state = _uiState.value
+        val current = state.activeSignal ?: return
+        if (!current.isManual) return
+
+        val nextDir = direction ?: current.direction
+        val nextSlBasis = slBasis ?: state.manualSlBasis
+        val nextRr = targetRr ?: state.manualTargetRr
+        val scan = state.scanResults.firstOrNull { it.symbol == current.symbol }
+        val freshEntry = state.liveTickers[current.symbol]?.lastPrice ?: current.entryPrice
+
+        val rebuilt = buildManualSignal(
+            symbol = current.symbol,
+            entryPrice = freshEntry,
+            direction = nextDir,
+            atr14 = scan?.atr14_1h,
+            slBasis = nextSlBasis,
+            targetRr = nextRr
+        )
+        _uiState.update {
+            it.copy(
+                activeSignal = rebuilt,
+                manualSlBasis = nextSlBasis,
+                manualTargetRr = nextRr,
+                calculation = compute(it.balance, rebuilt, it.leverage, it.riskPercent),
+                actionBanner = null
+            )
+        }
+    }
+
+    private fun buildManualSignal(
+        symbol: String,
+        entryPrice: Double,
+        direction: TradeDirection,
+        atr14: Double?,
+        slBasis: ManualSlBasis,
+        targetRr: Double
+    ): SniperSignal {
+        val levels = StrategyEngine.buildManualTradeLevels(
+            entryPrice = entryPrice,
+            direction = direction,
+            atr14 = atr14,
+            slBasis = slBasis,
+            targetRr = targetRr
+        )
+        return SniperSignal(
+            id = "manual_${symbol}_${direction.name}",
+            symbol = symbol,
+            baseAsset = symbol.removeSuffix("USDT"),
+            direction = direction,
+            marginMode = "Isolated",
+            strategyName = "Manual Trade (${slBasis.label} • 1:${"%.1f".format(targetRr)})",
+            entryPrice = entryPrice,
+            stopLossPrice = levels.stopLossPrice,
+            takeProfitPrice = levels.tp2Price,
+            tp1Price = levels.tp1Price,
+            tp2Price = levels.tp2Price,
+            tp3Price = levels.tp3Price,
+            expiresInSeconds = 0,
+            isManual = true
+        )
     }
 
     fun openWatchlistDialog() {
@@ -185,16 +320,22 @@ class SignalsViewModel(
     private fun observeRiskDefaults() {
         viewModelScope.launch {
             riskSettingsStore.settings.collect { settings ->
+                val modeChanged = settings.strategyMode != _uiState.value.strategyMode
                 _uiState.update { state ->
                     val targetLev = settings.defaultLeverage.coerceIn(1, settings.maxLeverage)
                     val calc = state.activeSignal?.let {
                         compute(state.balance, it, targetLev, settings.defaultRiskPercent)
                     }
                     state.copy(
+                        strategyMode = settings.strategyMode,
                         riskPercent = settings.defaultRiskPercent,
                         leverage = targetLev,
                         calculation = calc
                     )
+                }
+                if (modeChanged) {
+                    rejectedSignalIds.clear()
+                    scanMarket(manual = false)
                 }
             }
         }
@@ -270,7 +411,8 @@ class SignalsViewModel(
             while (isActive) {
                 delay(1_000L)
                 _uiState.update { state ->
-                    if (state.activeSignal != null && state.remainingSeconds > 0) {
+                    val sig = state.activeSignal
+                    if (sig != null && !sig.isManual && state.remainingSeconds > 0) {
                         state.copy(remainingSeconds = state.remainingSeconds - 1)
                     } else {
                         state
@@ -300,6 +442,10 @@ class SignalsViewModel(
 
     private suspend fun scanMarket(manual: Boolean) {
         val symbolsToScan = watchlistStore.currentSymbols()
+        val mode = riskSettingsStore.settings.value.strategyMode
+        val entryInterval = if (mode == StrategyFilterMode.STRICT) KlineInterval.H1 else KlineInterval.M15
+        val trendInterval = if (mode == StrategyFilterMode.STRICT) KlineInterval.H4 else KlineInterval.H1
+
         _uiState.update {
             it.copy(
                 isScanning = true,
@@ -314,38 +460,38 @@ class SignalsViewModel(
         val evalEquity = currentState.balance.totalEquityUsdt.takeIf { it > 0.0 } ?: 10_000.0
         val evalAvail = currentState.balance.availableUsdt.takeIf { it > 0.0 } ?: evalEquity
 
-        // Limit parallel Bybit kline requests to stay comfortably within public rate limits
         val concurrencyGate = Semaphore(permits = 4)
 
         val results = coroutineScope {
             symbolsToScan.map { symbol ->
                 async {
                     concurrencyGate.withPermit {
-                        val h1Deferred = async {
-                            bybitMarketClient.fetchKlines(symbol, KlineInterval.H1, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
+                        val entryDeferred = async {
+                            bybitMarketClient.fetchKlines(symbol, entryInterval, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
                         }
-                        val h4Deferred = async {
-                            bybitMarketClient.fetchKlines(symbol, KlineInterval.H4, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
+                        val trendDeferred = async {
+                            bybitMarketClient.fetchKlines(symbol, trendInterval, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
                         }
 
-                        val h1Res = h1Deferred.await()
-                        val h4Res = h4Deferred.await()
+                        val entryRes = entryDeferred.await()
+                        val trendRes = trendDeferred.await()
 
-                        if (h1Res.isFailure || h4Res.isFailure) {
-                            val err = h1Res.exceptionOrNull()?.message
-                                ?: h4Res.exceptionOrNull()?.message
+                        if (entryRes.isFailure || trendRes.isFailure) {
+                            val err = entryRes.exceptionOrNull()?.message
+                                ?: trendRes.exceptionOrNull()?.message
                                 ?: "Kline request failed"
                             synchronized(errors) { errors.add("$symbol: $err") }
                             return@withPermit null
                         }
 
-                        val closed1h = dropFormingCandle(h1Res.getOrDefault(emptyList()), KlineInterval.H1, nowMs)
-                        val closed4h = dropFormingCandle(h4Res.getOrDefault(emptyList()), KlineInterval.H4, nowMs)
+                        val closedEntry = dropFormingCandle(entryRes.getOrDefault(emptyList()), entryInterval, nowMs)
+                        val closedTrend = dropFormingCandle(trendRes.getOrDefault(emptyList()), trendInterval, nowMs)
 
-                        strategyEngine.evaluatePair(
+                        strategyEngine.evaluatePairWithMode(
                             symbol = symbol,
-                            candles1h = closed1h,
-                            candles4h = closed4h,
+                            entryCandles = closedEntry,
+                            trendCandles = closedTrend,
+                            mode = mode,
                             equityUsdt = evalEquity,
                             availableBalanceUsdt = evalAvail,
                             riskPercent = currentState.riskPercent,
@@ -363,9 +509,10 @@ class SignalsViewModel(
             .filterNot { rejectedSignalIds.contains(it.id) }
             .forEach { detectedSignals.add(it) }
 
-        val nextActive = detectedSignals.firstOrNull()
-
         _uiState.update { state ->
+            // Do not overwrite an open Manual Trade card during background periodic refresh
+            val preserveManual = state.activeSignal?.isManual == true && !manual
+            val nextActive = if (preserveManual) state.activeSignal else detectedSignals.firstOrNull()
             val calc = nextActive?.let {
                 compute(state.balance, it, state.leverage, state.riskPercent)
             }
@@ -376,7 +523,7 @@ class SignalsViewModel(
                 scanResults = results,
                 activeSignal = nextActive,
                 activeSignalCount = detectedSignals.size,
-                remainingSeconds = nextActive?.expiresInSeconds ?: 0,
+                remainingSeconds = if (preserveManual) 0 else (nextActive?.expiresInSeconds ?: 0),
                 calculation = calc
             )
         }
@@ -409,7 +556,8 @@ class SignalsViewModel(
             tp1Price = tp1Price,
             tp2Price = tp2Price,
             tp3Price = tp3Price,
-            expiresInSeconds = SIGNAL_TTL_SECONDS
+            expiresInSeconds = SIGNAL_TTL_SECONDS,
+            isManual = false
         )
     }
 
@@ -433,6 +581,19 @@ class SignalsViewModel(
         }
     }
 
+    fun setRiskPercent(newRisk: Double) {
+        _uiState.update { state ->
+            val calc = state.activeSignal?.let {
+                compute(state.balance, it, state.leverage, newRisk)
+            }
+            state.copy(
+                riskPercent = newRisk,
+                calculation = calc,
+                actionBanner = null
+            )
+        }
+    }
+
     fun cycleRiskPercent() {
         _uiState.update { state ->
             val currentIdx = riskPresets.indexOfFirst { it == state.riskPercent }
@@ -450,6 +611,10 @@ class SignalsViewModel(
 
     fun rejectCurrentSignal() {
         val current = _uiState.value.activeSignal ?: return
+        if (current.isManual) {
+            closeManualTrade()
+            return
+        }
         rejectedSignalIds.add(current.id)
         detectedSignals.removeAll { it.id == current.id }
 

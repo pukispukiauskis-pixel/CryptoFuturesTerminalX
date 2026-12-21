@@ -1,6 +1,7 @@
 package com.cftx.terminal.domain.engine
 
 import com.cftx.terminal.data.api.Candle
+import com.cftx.terminal.data.local.StrategyFilterMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -172,6 +173,93 @@ class StrategyEngineTest {
 
         assertNull(result.signal)
         assertTrue(result.statusNote.contains("unsafe isolated liquidation", ignoreCase = true))
+    }
+
+    @Test
+    fun evaluatePairWithMode_balancedMode_triggersOn1hTrendAnd15mEma21Pullback() {
+        val candles1hTrend = buildTrendingCandles(count = 130, startPrice = 150.0, step = 0.6)
+        val candles15mEntry = buildBalancedLongPullback15mSeries()
+
+        val result = engine.evaluatePairWithMode(
+            symbol = "SOLUSDT",
+            entryCandles = candles15mEntry,
+            trendCandles = candles1hTrend,
+            mode = StrategyFilterMode.BALANCED,
+            leverage = 5
+        )
+
+        assertEquals(StrategyFilterMode.BALANCED, result.filterMode)
+        assertEquals(TrendBias.BULLISH, result.trend4h)
+        assertTrue("1h ADX should be > 15, was ${result.adx4h}", result.adx4h > 15.0)
+        assertTrue("15m RSI should be in 35..65, was ${result.rsi14_1h}", result.rsi14_1h in 35.0..65.0)
+
+        val signal = result.signal
+        assertNotNull("Expected valid BALANCED LONG signal, statusNote=${result.statusNote}", signal)
+        signal!!
+        assertEquals(TradeDirection.LONG, signal.direction)
+        assertTrue(signal.primaryRiskReward >= 1.5)
+    }
+
+    @Test
+    fun buildManualTradeLevels_computesAtrAndFixedSlAndTpRatios() {
+        val atrLong = StrategyEngine.buildManualTradeLevels(
+            entryPrice = 90_000.0,
+            direction = TradeDirection.LONG,
+            atr14 = 1_000.0,
+            slBasis = ManualSlBasis.ATR,
+            targetRr = 2.0
+        )
+        // SL = 90,000 - 1.5 * 1,000 = 88,500
+        assertEquals(88_500.0, atrLong.stopLossPrice, 0.01)
+        // TP1 = 90,000 + 1,500 * 1.5 = 92,250; TP2 = 90,000 + 1,500 * 2.0 = 93,000
+        assertEquals(92_250.0, atrLong.tp1Price, 0.01)
+        assertEquals(93_000.0, atrLong.tp2Price, 0.01)
+
+        val fixedShort = StrategyEngine.buildManualTradeLevels(
+            entryPrice = 3_000.0,
+            direction = TradeDirection.SHORT,
+            atr14 = null,
+            slBasis = ManualSlBasis.FIXED_2_0,
+            targetRr = 1.5
+        )
+        // SL = 3,000 + 2% (60) = 3,060; TP2 (1:1.5) = 3,000 - 90 = 2,910
+        assertEquals(3_060.0, fixedShort.stopLossPrice, 0.01)
+        assertEquals(2_910.0, fixedShort.tp2Price, 0.01)
+    }
+
+    private fun buildBalancedLongPullback15mSeries(): List<Candle> {
+        val list = mutableListOf<Candle>()
+        var price = 200.0
+        var time = 1_700_000_000_000L
+
+        for (i in 0 until 45) {
+            val open = price
+            val delta = if (i % 3 == 0) -0.4 else 0.7
+            val close = open + delta
+            val high = maxOf(open, close) + 0.5
+            val low = minOf(open, close) - 0.5
+            list.add(Candle(time, open, high, low, close, 5_000.0))
+            price = close
+            time += 900_000L
+        }
+
+        for (i in 0 until 6) {
+            val open = price
+            val close = open - 0.6
+            val high = open + 0.3
+            val low = close - 0.4
+            list.add(Candle(time, open, high, low, close, 4_500.0))
+            price = close
+            time += 900_000L
+        }
+
+        val currentEma21 = StrategyEngine.calculateEma(list.map { it.close }, 21).last()
+        val bounceOpen = currentEma21 - 0.1
+        val bounceLow = currentEma21 - 0.5
+        val bounceClose = currentEma21 + 0.8
+        val bounceHigh = bounceClose + 0.4
+        list.add(Candle(time, bounceOpen, bounceHigh, bounceLow, bounceClose, 7_000.0))
+        return list
     }
 
     private fun buildTrendingCandles(count: Int, startPrice: Double, step: Double): List<Candle> {

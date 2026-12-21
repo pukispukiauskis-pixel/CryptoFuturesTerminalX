@@ -8,6 +8,7 @@ import com.cftx.terminal.data.api.Candle
 import com.cftx.terminal.data.api.KlineInterval
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SignalAlertStore
+import com.cftx.terminal.data.local.StrategyFilterMode
 import com.cftx.terminal.data.local.WatchlistStore
 import com.cftx.terminal.domain.engine.StrategyEngine
 import kotlinx.coroutines.async
@@ -18,7 +19,8 @@ import kotlinx.coroutines.sync.withPermit
 
 /**
  * Periodic 15-minute background scanner evaluating all Watchlist USDT Perpetual pairs
- * against StrategyEngine ("Trend + Pullback" v1.0) and sending deduplicated Android alerts.
+ * using the user's selected filter mode (Strict 1h/4h or Balanced 15m/1h) and sending
+ * deduplicated Android notifications.
  */
 class SignalScannerWorker(
     appContext: Context,
@@ -44,6 +46,10 @@ class SignalScannerWorker(
         val symbols = watchlistStore.currentSymbols()
         if (symbols.isEmpty()) return Result.success()
 
+        val mode = riskSettings.strategyMode
+        val entryInterval = if (mode == StrategyFilterMode.STRICT) KlineInterval.H1 else KlineInterval.M15
+        val trendInterval = if (mode == StrategyFilterMode.STRICT) KlineInterval.H4 else KlineInterval.H1
+
         val nowMs = System.currentTimeMillis()
         val gate = Semaphore(permits = 3)
         val evalLeverage = riskSettings.defaultLeverage.coerceIn(1, riskSettings.maxLeverage)
@@ -53,25 +59,26 @@ class SignalScannerWorker(
                 symbols.map { symbol ->
                     async {
                         gate.withPermit {
-                            val h1Res = marketClient.fetchKlines(
+                            val entryRes = marketClient.fetchKlines(
                                 symbol = symbol,
-                                interval = KlineInterval.H1,
+                                interval = entryInterval,
                                 limit = BybitMarketClient.DEFAULT_CANDLE_LIMIT
                             )
-                            val h4Res = marketClient.fetchKlines(
+                            val trendRes = marketClient.fetchKlines(
                                 symbol = symbol,
-                                interval = KlineInterval.H4,
+                                interval = trendInterval,
                                 limit = BybitMarketClient.DEFAULT_CANDLE_LIMIT
                             )
-                            if (h1Res.isFailure || h4Res.isFailure) return@withPermit
+                            if (entryRes.isFailure || trendRes.isFailure) return@withPermit
 
-                            val closed1h = dropFormingCandle(h1Res.getOrDefault(emptyList()), KlineInterval.H1, nowMs)
-                            val closed4h = dropFormingCandle(h4Res.getOrDefault(emptyList()), KlineInterval.H4, nowMs)
+                            val closedEntry = dropFormingCandle(entryRes.getOrDefault(emptyList()), entryInterval, nowMs)
+                            val closedTrend = dropFormingCandle(trendRes.getOrDefault(emptyList()), trendInterval, nowMs)
 
-                            val scan = strategyEngine.evaluatePair(
+                            val scan = strategyEngine.evaluatePairWithMode(
                                 symbol = symbol,
-                                candles1h = closed1h,
-                                candles4h = closed4h,
+                                entryCandles = closedEntry,
+                                trendCandles = closedTrend,
+                                mode = mode,
                                 riskPercent = riskSettings.defaultRiskPercent,
                                 leverage = evalLeverage,
                                 nowMs = nowMs
