@@ -27,6 +27,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
@@ -67,6 +68,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -80,6 +82,7 @@ import com.cftx.terminal.domain.engine.IsolatedFuturesCalculation
 import com.cftx.terminal.domain.engine.LiquidationSafety
 import com.cftx.terminal.domain.engine.ManualSlBasis
 import com.cftx.terminal.domain.engine.PairScanResult
+import com.cftx.terminal.domain.engine.PositionSizingMode
 import com.cftx.terminal.domain.engine.TradeDirection
 import com.cftx.terminal.domain.engine.TrendBias
 import com.cftx.terminal.ui.theme.CftxColors
@@ -92,6 +95,7 @@ import kotlin.math.roundToInt
 private val LEVERAGE_PRESETS = listOf(1, 2, 3, 5, 10, 20, 50)
 private val MANUAL_RR_PRESETS = listOf(1.5, 2.0, 2.5)
 private val RISK_PERCENT_PRESETS = listOf(0.5, 1.0, 1.5, 2.0)
+private val FIXED_MARGIN_PRESETS = listOf(5.0, 10.0, 25.0, 50.0)
 
 @Composable
 fun SignalsScreen(
@@ -209,12 +213,18 @@ fun SignalsScreen(
                 remainingSeconds = uiState.remainingSeconds,
                 leverage = uiState.leverage,
                 riskPercent = uiState.riskPercent,
+                sizingMode = uiState.sizingMode,
+                fixedMarginText = uiState.fixedMarginText,
+                fixedMarginUsdt = uiState.fixedMarginUsdt,
                 manualSlBasis = uiState.manualSlBasis,
                 manualTargetRr = uiState.manualTargetRr,
                 calculation = calculation,
                 onLeverageChange = viewModel::onLeverageChanged,
                 onCycleRiskPercent = viewModel::cycleRiskPercent,
                 onSelectRiskPercent = viewModel::setRiskPercent,
+                onSelectSizingMode = viewModel::setSizingMode,
+                onSelectFixedMarginPreset = viewModel::selectFixedMarginPreset,
+                onFixedMarginTextChange = viewModel::onFixedMarginTextChanged,
                 onManualDirectionChange = viewModel::setManualDirection,
                 onManualSlBasisChange = viewModel::setManualSlBasis,
                 onManualTargetRrChange = viewModel::setManualTargetRr,
@@ -757,12 +767,18 @@ private fun SniperSignalCard(
     remainingSeconds: Int,
     leverage: Int,
     riskPercent: Double,
+    sizingMode: PositionSizingMode,
+    fixedMarginText: String,
+    fixedMarginUsdt: Double,
     manualSlBasis: ManualSlBasis,
     manualTargetRr: Double,
     calculation: IsolatedFuturesCalculation,
     onLeverageChange: (Int) -> Unit,
     onCycleRiskPercent: () -> Unit,
     onSelectRiskPercent: (Double) -> Unit,
+    onSelectSizingMode: (PositionSizingMode) -> Unit,
+    onSelectFixedMarginPreset: (Double) -> Unit,
+    onFixedMarginTextChange: (String) -> Unit,
     onManualDirectionChange: (TradeDirection) -> Unit,
     onManualSlBasisChange: (ManualSlBasis) -> Unit,
     onManualTargetRrChange: (Double) -> Unit,
@@ -946,9 +962,130 @@ private fun SniperSignalCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
-            // Target R:R (1:1.5 / 1:2.0 / 1:2.5) + Risk % selector
+            // Position Sizing Mode Toggle: Risk % vs Fixed USDT
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(CftxColors.InputSurface)
+                    .border(1.dp, CftxColors.Border, RoundedCornerShape(9.dp))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                PositionSizingMode.entries.forEach { mode ->
+                    val sel = sizingMode == mode
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(
+                                if (sel) CftxColors.AccentPurple.copy(alpha = 0.28f)
+                                else Color.Transparent
+                            )
+                            .border(
+                                width = if (sel) 1.dp else 0.dp,
+                                color = if (sel) CftxColors.AccentPurple else Color.Transparent,
+                                shape = RoundedCornerShape(7.dp)
+                            )
+                            .clickable { onSelectSizingMode(mode) }
+                            .padding(vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = mode.label.uppercase(Locale.US),
+                            color = if (sel) CftxColors.TextPrimary else CftxColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 0.5.sp
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            if (sizingMode == PositionSizingMode.FIXED_USDT) {
+                // Fixed USDT Margin Presets ($5, $10, $25, $50) + Custom USDT Input
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FIXED_MARGIN_PRESETS.forEach { preset ->
+                        val sel = abs(fixedMarginUsdt - preset) < 0.001
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(
+                                    if (sel) CftxColors.AccentPurple.copy(alpha = 0.24f)
+                                    else CftxColors.InputSurface
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = if (sel) CftxColors.AccentPurple else CftxColors.Border,
+                                    shape = RoundedCornerShape(7.dp)
+                                )
+                                .clickable { onSelectFixedMarginPreset(preset) }
+                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "\$${preset.toInt()}",
+                                color = if (sel) CftxColors.TextPrimary else CftxColors.TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(CftxColors.InputSurface)
+                            .border(1.dp, CftxColors.AccentPurple.copy(alpha = 0.7f), RoundedCornerShape(7.dp))
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "$",
+                            color = CftxColors.AccentPurpleBright,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Spacer(modifier = Modifier.width(3.dp))
+                        BasicTextField(
+                            value = fixedMarginText,
+                            onValueChange = onFixedMarginTextChange,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            textStyle = TextStyle(
+                                color = CftxColors.TextPrimary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            cursorBrush = SolidColor(CftxColors.AccentPurple),
+                            decorationBox = { inner ->
+                                if (fixedMarginText.isEmpty()) {
+                                    Text(
+                                        text = "USDT",
+                                        color = CftxColors.TextMuted,
+                                        fontSize = 11.5.sp
+                                    )
+                                }
+                                inner()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+
+            // Target R:R (1:1.5 / 1:2.0 / 1:2.5) + Risk % selector (when Risk % mode is active)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -984,33 +1121,35 @@ private fun SniperSignalCard(
                         )
                     }
                 }
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "RISK:",
-                    color = CftxColors.TextSecondary,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                RISK_PERCENT_PRESETS.forEach { r ->
-                    val sel = abs(riskPercent - r) < 0.05
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (sel) CftxColors.AccentPurple.copy(alpha = 0.24f) else CftxColors.InputSurface)
-                            .border(
-                                1.dp,
-                                if (sel) CftxColors.AccentPurple else CftxColors.Border,
-                                RoundedCornerShape(6.dp)
+                if (sizingMode == PositionSizingMode.RISK_PERCENT) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "RISK:",
+                        color = CftxColors.TextSecondary,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    RISK_PERCENT_PRESETS.forEach { r ->
+                        val sel = abs(riskPercent - r) < 0.05
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (sel) CftxColors.AccentPurple.copy(alpha = 0.24f) else CftxColors.InputSurface)
+                                .border(
+                                    1.dp,
+                                    if (sel) CftxColors.AccentPurple else CftxColors.Border,
+                                    RoundedCornerShape(6.dp)
+                                )
+                                .clickable { onSelectRiskPercent(r) }
+                                .padding(horizontal = 7.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = "${"%.1f".format(Locale.US, r)}%",
+                                color = if (sel) CftxColors.TextPrimary else CftxColors.TextSecondary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
                             )
-                            .clickable { onSelectRiskPercent(r) }
-                            .padding(horizontal = 7.dp, vertical = 4.dp)
-                    ) {
-                        Text(
-                            text = "${"%.1f".format(Locale.US, r)}%",
-                            color = if (sel) CftxColors.TextPrimary else CftxColors.TextSecondary,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        }
                     }
                 }
             }
@@ -1299,7 +1438,7 @@ private fun SniperSignalCard(
                 modifier = Modifier
                     .weight(0.88f)
                     .clip(RoundedCornerShape(8.dp))
-                    .clickable(onClick = onCycleRiskPercent)
+                    .clickable(enabled = !(signal.isManual && sizingMode == PositionSizingMode.FIXED_USDT), onClick = onCycleRiskPercent)
                     .padding(vertical = 2.dp)
             ) {
                 Text(
@@ -1311,8 +1450,14 @@ private fun SniperSignalCard(
                     maxLines = 1
                 )
                 Spacer(modifier = Modifier.height(4.dp))
+                val isFixedUsdt = signal.isManual && sizingMode == PositionSizingMode.FIXED_USDT
+                val riskPctText = if (isFixedUsdt) {
+                    "${"%.2f".format(Locale.US, calculation.effectiveRiskPercent)}%"
+                } else {
+                    "${"%.1f".format(Locale.US, calculation.effectiveRiskPercent)}%"
+                }
                 Text(
-                    text = "${"%.1f".format(Locale.US, riskPercent)}%",
+                    text = riskPctText,
                     color = CftxColors.TextPrimary,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.ExtraBold
@@ -1400,7 +1545,34 @@ private fun SniperSignalCard(
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        // Inline validation notice when margin exceeds balance or below Bybit minOrderQty / minNotional
+        val guardNotice = when {
+            !calculation.hasValidStopLoss -> "Valid Stop-Loss is required to place order."
+            !calculation.isLiquidationSafe -> "Liquidation is closer than Stop-Loss. Lower leverage."
+            !calculation.hasSufficientMargin -> "Margin ($${formatPrice(calculation.requiredMarginUsdt)} USDT) exceeds available balance."
+            !calculation.meetsExchangeMinimums -> calculation.exchangeMinimumWarning
+            else -> null
+        }
+        if (guardNotice != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(CftxColors.ShortRedSurface)
+                    .border(1.dp, CftxColors.ShortRed.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 7.dp)
+            ) {
+                Text(
+                    text = guardNotice,
+                    color = CftxColors.ShortRed,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
 
         // REJECT & CONFIRM Buttons Row
         Row(

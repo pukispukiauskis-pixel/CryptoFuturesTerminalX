@@ -1,10 +1,16 @@
 package com.cftx.terminal.domain.engine
 
+import java.util.Locale
 import kotlin.math.abs
 
 enum class TradeDirection {
     LONG,
     SHORT
+}
+
+enum class PositionSizingMode(val label: String) {
+    RISK_PERCENT("Risk %"),
+    FIXED_USDT("Fixed USDT")
 }
 
 enum class LiquidationSafety {
@@ -23,11 +29,17 @@ data class IsolatedFuturesInput(
     val takeProfitPrice: Double,
     val leverage: Int,
     val direction: TradeDirection,
-    val maintenanceMarginRate: Double = RiskCalculations.BYBIT_TIER1_MMR
+    val maintenanceMarginRate: Double = RiskCalculations.BYBIT_TIER1_MMR,
+    val sizingMode: PositionSizingMode = PositionSizingMode.RISK_PERCENT,
+    val fixedMarginUsdt: Double = 0.0,
+    val symbol: String = "",
+    val minNotionalUsdt: Double = RiskCalculations.BYBIT_MIN_NOTIONAL_USDT,
+    val minOrderQtyOverride: Double? = null
 )
 
 data class IsolatedFuturesCalculation(
     val riskAmountUsdt: Double,
+    val effectiveRiskPercent: Double,
     val positionSizeBase: Double,
     val notionalValueUsdt: Double,
     val requiredMarginUsdt: Double,
@@ -38,17 +50,35 @@ data class IsolatedFuturesCalculation(
     val hasValidStopLoss: Boolean,
     val isLiquidationSafe: Boolean,
     val hasSufficientMargin: Boolean,
+    val meetsExchangeMinimums: Boolean,
+    val exchangeMinimumWarning: String?,
     val liquidationSafety: LiquidationSafety,
     val canConfirm: Boolean
 )
 
 /**
  * Exact Bybit USDT Linear Perpetual (Isolated Margin) futures risk & liquidation engine.
+ * Supports both Risk % sizing and Fixed USDT margin sizing with exchange minimum guards.
  */
 object RiskCalculations {
 
     /** Bybit USDT Perpetual Tier 1 Maintenance Margin Rate (0.5%) */
     const val BYBIT_TIER1_MMR = 0.005
+
+    /** Bybit Linear USDT Perpetual minimum notional order value (5 USDT) */
+    const val BYBIT_MIN_NOTIONAL_USDT = 5.0
+
+    fun minOrderQtyForSymbol(symbol: String): Double {
+        val norm = symbol.trim().uppercase(Locale.US)
+        if (norm.isEmpty()) return 0.0
+        return when {
+            norm.startsWith("BTC") -> 0.001
+            norm.startsWith("ETH") || norm.startsWith("BNB") -> 0.01
+            norm.startsWith("SOL") || norm.startsWith("AVAX") || norm.startsWith("LINK") -> 0.1
+            norm.startsWith("XRP") || norm.startsWith("DOGE") || norm.startsWith("SUI") || norm.startsWith("ADA") -> 1.0
+            else -> 0.1
+        }
+    }
 
     fun calculateRiskRewardRatio(
         entryPrice: Double,
@@ -124,7 +154,6 @@ object RiskCalculations {
 
     fun evaluateIsolatedTrade(input: IsolatedFuturesInput): IsolatedFuturesCalculation {
         val validSl = isStopLossValid(input.entryPrice, input.stopLossPrice, input.direction)
-        val riskAmount = calculateRiskAmountUsdt(input.equityUsdt, input.riskPercent)
         val liqPrice = calculateIsolatedLiquidationPrice(
             entryPrice = input.entryPrice,
             leverage = input.leverage,
@@ -139,11 +168,17 @@ object RiskCalculations {
         }
 
         if (!validSl || input.stopLossPrice == null) {
+            val baseRisk = if (input.sizingMode == PositionSizingMode.RISK_PERCENT) {
+                calculateRiskAmountUsdt(input.equityUsdt, input.riskPercent)
+            } else {
+                0.0
+            }
             return IsolatedFuturesCalculation(
-                riskAmountUsdt = riskAmount,
+                riskAmountUsdt = baseRisk,
+                effectiveRiskPercent = if (input.sizingMode == PositionSizingMode.RISK_PERCENT) input.riskPercent else 0.0,
                 positionSizeBase = 0.0,
                 notionalValueUsdt = 0.0,
-                requiredMarginUsdt = 0.0,
+                requiredMarginUsdt = if (input.sizingMode == PositionSizingMode.FIXED_USDT) input.fixedMarginUsdt.coerceAtLeast(0.0) else 0.0,
                 liquidationPrice = liqPrice,
                 riskRewardRatio = 0.0,
                 stopLossPercent = 0.0,
@@ -151,21 +186,50 @@ object RiskCalculations {
                 hasValidStopLoss = false,
                 isLiquidationSafe = false,
                 hasSufficientMargin = false,
+                meetsExchangeMinimums = false,
+                exchangeMinimumWarning = null,
                 liquidationSafety = LiquidationSafety.NO_STOP_LOSS,
                 canConfirm = false
             )
         }
 
         val slPrice = input.stopLossPrice
+        val stopDistance = abs(input.entryPrice - slPrice)
         val slPercent = ((slPrice - input.entryPrice) / input.entryPrice) * 100.0
-        val qtyBase = calculatePositionSizeBase(
-            accountEquityUsdt = input.equityUsdt,
-            riskPercent = input.riskPercent,
-            entryPrice = input.entryPrice,
-            stopLossPrice = slPrice
-        )
-        val notional = qtyBase * input.entryPrice
-        val requiredMargin = calculateRequiredMarginUsdt(notional, input.leverage)
+
+        val qtyBase: Double
+        val notional: Double
+        val requiredMargin: Double
+        val riskAmount: Double
+        val effectiveRiskPct: Double
+
+        when (input.sizingMode) {
+            PositionSizingMode.RISK_PERCENT -> {
+                riskAmount = calculateRiskAmountUsdt(input.equityUsdt, input.riskPercent)
+                effectiveRiskPct = input.riskPercent
+                qtyBase = calculatePositionSizeBase(
+                    accountEquityUsdt = input.equityUsdt,
+                    riskPercent = input.riskPercent,
+                    entryPrice = input.entryPrice,
+                    stopLossPrice = slPrice
+                )
+                notional = qtyBase * input.entryPrice
+                requiredMargin = calculateRequiredMarginUsdt(notional, input.leverage)
+            }
+
+            PositionSizingMode.FIXED_USDT -> {
+                requiredMargin = input.fixedMarginUsdt.coerceAtLeast(0.0)
+                notional = requiredMargin * input.leverage.coerceAtLeast(1).toDouble()
+                qtyBase = if (input.entryPrice > 0.0) notional / input.entryPrice else 0.0
+                riskAmount = qtyBase * stopDistance
+                effectiveRiskPct = if (input.equityUsdt > 0.0) {
+                    (riskAmount / input.equityUsdt) * 100.0
+                } else {
+                    0.0
+                }
+            }
+        }
+
         val rr = calculateRiskRewardRatio(input.entryPrice, slPrice, input.takeProfitPrice)
 
         val isLiqSafe = when (input.direction) {
@@ -180,10 +244,25 @@ object RiskCalculations {
         }
 
         val hasMargin = requiredMargin > 0.0 && requiredMargin <= input.availableBalanceUsdt
-        val canConfirm = validSl && isLiqSafe && hasMargin && qtyBase > 0.0
+
+        val minQty = input.minOrderQtyOverride ?: minOrderQtyForSymbol(input.symbol)
+        val meetsMinNotional = notional >= input.minNotionalUsdt
+        val meetsMinQty = minQty <= 0.0 || qtyBase >= minQty
+        val meetsMinimums = meetsMinNotional && meetsMinQty
+        val baseAsset = input.symbol.removeSuffix("USDT").ifBlank { "units" }
+        val minWarning = when {
+            !meetsMinNotional ->
+                "Below Bybit min notional ($${"%.2f".format(Locale.US, input.minNotionalUsdt)} USDT required)"
+            !meetsMinQty ->
+                "Below Bybit min order qty ($minQty $baseAsset required)"
+            else -> null
+        }
+
+        val canConfirm = validSl && isLiqSafe && hasMargin && meetsMinimums && qtyBase > 0.0
 
         return IsolatedFuturesCalculation(
             riskAmountUsdt = riskAmount,
+            effectiveRiskPercent = effectiveRiskPct,
             positionSizeBase = qtyBase,
             notionalValueUsdt = notional,
             requiredMarginUsdt = requiredMargin,
@@ -194,6 +273,8 @@ object RiskCalculations {
             hasValidStopLoss = true,
             isLiquidationSafe = isLiqSafe,
             hasSufficientMargin = hasMargin,
+            meetsExchangeMinimums = meetsMinimums,
+            exchangeMinimumWarning = minWarning,
             liquidationSafety = safetyStatus,
             canConfirm = canConfirm
         )

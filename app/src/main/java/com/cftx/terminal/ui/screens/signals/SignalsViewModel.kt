@@ -21,6 +21,7 @@ import com.cftx.terminal.domain.engine.IsolatedFuturesCalculation
 import com.cftx.terminal.domain.engine.IsolatedFuturesInput
 import com.cftx.terminal.domain.engine.ManualSlBasis
 import com.cftx.terminal.domain.engine.PairScanResult
+import com.cftx.terminal.domain.engine.PositionSizingMode
 import com.cftx.terminal.domain.engine.RiskCalculations
 import com.cftx.terminal.domain.engine.StrategyEngine
 import com.cftx.terminal.domain.engine.StrategySignal
@@ -86,6 +87,9 @@ data class SignalsUiState(
     val remainingSeconds: Int = 0,
     val leverage: Int = 10,
     val riskPercent: Double = 1.0,
+    val sizingMode: PositionSizingMode = PositionSizingMode.RISK_PERCENT,
+    val fixedMarginText: String = "10",
+    val fixedMarginUsdt: Double = 10.0,
     val manualSlBasis: ManualSlBasis = ManualSlBasis.ATR,
     val manualTargetRr: Double = 2.0,
     val calculation: IsolatedFuturesCalculation? = null,
@@ -171,10 +175,99 @@ class SignalsViewModel(
             current.copy(
                 activeSignal = manualSignal,
                 remainingSeconds = 0,
-                calculation = compute(current.balance, manualSignal, current.leverage, current.riskPercent),
+                calculation = compute(
+                    balance = current.balance,
+                    signal = manualSignal,
+                    leverage = current.leverage,
+                    riskPercent = current.riskPercent,
+                    sizingMode = current.sizingMode,
+                    fixedMarginUsdt = current.fixedMarginUsdt
+                ),
                 actionBanner = null
             )
         }
+    }
+
+    fun setSizingMode(mode: PositionSizingMode) {
+        _uiState.update { state ->
+            val calc = state.activeSignal?.let {
+                compute(
+                    balance = state.balance,
+                    signal = it,
+                    leverage = state.leverage,
+                    riskPercent = state.riskPercent,
+                    sizingMode = mode,
+                    fixedMarginUsdt = state.fixedMarginUsdt
+                )
+            }
+            state.copy(
+                sizingMode = mode,
+                calculation = calc,
+                actionBanner = null
+            )
+        }
+    }
+
+    fun selectFixedMarginPreset(amountUsdt: Double) {
+        val text = if (amountUsdt % 1.0 == 0.0) amountUsdt.toInt().toString() else amountUsdt.toString()
+        _uiState.update { state ->
+            val calc = state.activeSignal?.let {
+                compute(
+                    balance = state.balance,
+                    signal = it,
+                    leverage = state.leverage,
+                    riskPercent = state.riskPercent,
+                    sizingMode = PositionSizingMode.FIXED_USDT,
+                    fixedMarginUsdt = amountUsdt
+                )
+            }
+            state.copy(
+                sizingMode = PositionSizingMode.FIXED_USDT,
+                fixedMarginText = text,
+                fixedMarginUsdt = amountUsdt,
+                calculation = calc,
+                actionBanner = null
+            )
+        }
+    }
+
+    fun onFixedMarginTextChanged(raw: String) {
+        val sanitized = sanitizeDecimalInput(raw)
+        val parsed = sanitized.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+        _uiState.update { state ->
+            val calc = state.activeSignal?.let {
+                compute(
+                    balance = state.balance,
+                    signal = it,
+                    leverage = state.leverage,
+                    riskPercent = state.riskPercent,
+                    sizingMode = PositionSizingMode.FIXED_USDT,
+                    fixedMarginUsdt = parsed
+                )
+            }
+            state.copy(
+                sizingMode = PositionSizingMode.FIXED_USDT,
+                fixedMarginText = sanitized,
+                fixedMarginUsdt = parsed,
+                calculation = calc,
+                actionBanner = null
+            )
+        }
+    }
+
+    private fun sanitizeDecimalInput(raw: String): String {
+        val cleaned = raw.replace(',', '.')
+        val sb = StringBuilder()
+        var hasDot = false
+        for (ch in cleaned) {
+            if (ch.isDigit()) {
+                sb.append(ch)
+            } else if (ch == '.' && !hasDot) {
+                hasDot = true
+                sb.append(ch)
+            }
+        }
+        return sb.toString().take(10)
     }
 
     fun setManualDirection(direction: TradeDirection) {
@@ -231,7 +324,14 @@ class SignalsViewModel(
                 activeSignal = rebuilt,
                 manualSlBasis = nextSlBasis,
                 manualTargetRr = nextRr,
-                calculation = compute(it.balance, rebuilt, it.leverage, it.riskPercent),
+                calculation = compute(
+                    balance = it.balance,
+                    signal = rebuilt,
+                    leverage = it.leverage,
+                    riskPercent = it.riskPercent,
+                    sizingMode = it.sizingMode,
+                    fixedMarginUsdt = it.fixedMarginUsdt
+                ),
                 actionBanner = null
             )
         }
@@ -324,7 +424,14 @@ class SignalsViewModel(
                 _uiState.update { state ->
                     val targetLev = settings.defaultLeverage.coerceIn(1, settings.maxLeverage)
                     val calc = state.activeSignal?.let {
-                        compute(state.balance, it, targetLev, settings.defaultRiskPercent)
+                        compute(
+                            balance = state.balance,
+                            signal = it,
+                            leverage = targetLev,
+                            riskPercent = settings.defaultRiskPercent,
+                            sizingMode = state.sizingMode,
+                            fixedMarginUsdt = state.fixedMarginUsdt
+                        )
                     }
                     state.copy(
                         strategyMode = settings.strategyMode,
@@ -369,7 +476,14 @@ class SignalsViewModel(
                     )
                     _uiState.update { state ->
                         val calc = state.activeSignal?.let {
-                            compute(updatedBalance, it, state.leverage, state.riskPercent)
+                            compute(
+                                balance = updatedBalance,
+                                signal = it,
+                                leverage = state.leverage,
+                                riskPercent = state.riskPercent,
+                                sizingMode = state.sizingMode,
+                                fixedMarginUsdt = state.fixedMarginUsdt
+                            )
                         }
                         state.copy(balance = updatedBalance, calculation = calc)
                     }
@@ -514,7 +628,14 @@ class SignalsViewModel(
             val preserveManual = state.activeSignal?.isManual == true && !manual
             val nextActive = if (preserveManual) state.activeSignal else detectedSignals.firstOrNull()
             val calc = nextActive?.let {
-                compute(state.balance, it, state.leverage, state.riskPercent)
+                compute(
+                    balance = state.balance,
+                    signal = it,
+                    leverage = state.leverage,
+                    riskPercent = state.riskPercent,
+                    sizingMode = state.sizingMode,
+                    fixedMarginUsdt = state.fixedMarginUsdt
+                )
             }
             state.copy(
                 isScanning = false,
@@ -566,7 +687,14 @@ class SignalsViewModel(
         val clamped = newLeverage.coerceIn(1, maxLev)
         _uiState.update { state ->
             val calc = state.activeSignal?.let {
-                compute(state.balance, it, clamped, state.riskPercent)
+                compute(
+                    balance = state.balance,
+                    signal = it,
+                    leverage = clamped,
+                    riskPercent = state.riskPercent,
+                    sizingMode = state.sizingMode,
+                    fixedMarginUsdt = state.fixedMarginUsdt
+                )
             }
             state.copy(
                 leverage = clamped,
@@ -584,9 +712,17 @@ class SignalsViewModel(
     fun setRiskPercent(newRisk: Double) {
         _uiState.update { state ->
             val calc = state.activeSignal?.let {
-                compute(state.balance, it, state.leverage, newRisk)
+                compute(
+                    balance = state.balance,
+                    signal = it,
+                    leverage = state.leverage,
+                    riskPercent = newRisk,
+                    sizingMode = PositionSizingMode.RISK_PERCENT,
+                    fixedMarginUsdt = state.fixedMarginUsdt
+                )
             }
             state.copy(
+                sizingMode = PositionSizingMode.RISK_PERCENT,
                 riskPercent = newRisk,
                 calculation = calc,
                 actionBanner = null
@@ -599,9 +735,17 @@ class SignalsViewModel(
             val currentIdx = riskPresets.indexOfFirst { it == state.riskPercent }
             val nextRisk = riskPresets[(currentIdx + 1) % riskPresets.size]
             val calc = state.activeSignal?.let {
-                compute(state.balance, it, state.leverage, nextRisk)
+                compute(
+                    balance = state.balance,
+                    signal = it,
+                    leverage = state.leverage,
+                    riskPercent = nextRisk,
+                    sizingMode = PositionSizingMode.RISK_PERCENT,
+                    fixedMarginUsdt = state.fixedMarginUsdt
+                )
             }
             state.copy(
+                sizingMode = PositionSizingMode.RISK_PERCENT,
                 riskPercent = nextRisk,
                 calculation = calc,
                 actionBanner = null
@@ -658,6 +802,7 @@ class SignalsViewModel(
                 !calc.hasValidStopLoss -> "Order blocked: mandatory Stop-Loss is missing or invalid."
                 !calc.isLiquidationSafe -> "Order blocked: liquidation price is closer than Stop-Loss. Lower leverage."
                 !calc.hasSufficientMargin -> "Order blocked: required margin exceeds available USDT balance."
+                !calc.meetsExchangeMinimums -> calc.exchangeMinimumWarning ?: "Order blocked: below Bybit minimum order requirements."
                 else -> "Order validation failed."
             }
             _uiState.update { it.copy(actionBanner = reason, actionBannerIsError = true) }
@@ -682,7 +827,7 @@ class SignalsViewModel(
                 takeProfitPrice = signal.takeProfitPrice,
                 equityUsdt = state.balance.totalEquityUsdt,
                 availableBalanceUsdt = state.balance.availableUsdt,
-                riskPercent = state.riskPercent
+                riskPercent = calc.effectiveRiskPercent
             )
 
             when (result) {
@@ -703,7 +848,7 @@ class SignalsViewModel(
                         tp2Price = signal.tp2Price,
                         tp3Price = signal.tp3Price,
                         liquidationPrice = calc.liquidationPrice,
-                        riskPercent = state.riskPercent,
+                        riskPercent = calc.effectiveRiskPercent,
                         riskAmountUsdt = calc.riskAmountUsdt,
                         riskRewardRatio = calc.riskRewardRatio,
                         isOpen = true,
@@ -840,10 +985,13 @@ class SignalsViewModel(
         balance: AccountBalanceSummary,
         signal: SniperSignal,
         leverage: Int,
-        riskPercent: Double
+        riskPercent: Double,
+        sizingMode: PositionSizingMode = PositionSizingMode.RISK_PERCENT,
+        fixedMarginUsdt: Double = 10.0
     ): IsolatedFuturesCalculation {
         val evalEquity = balance.totalEquityUsdt.takeIf { it > 0.0 } ?: 10_000.0
         val evalAvail = balance.availableUsdt.takeIf { it > 0.0 } ?: evalEquity
+        val activeSizingMode = if (signal.isManual) sizingMode else PositionSizingMode.RISK_PERCENT
         return RiskCalculations.evaluateIsolatedTrade(
             IsolatedFuturesInput(
                 equityUsdt = evalEquity,
@@ -854,7 +1002,10 @@ class SignalsViewModel(
                 takeProfitPrice = signal.takeProfitPrice,
                 leverage = leverage,
                 direction = signal.direction,
-                maintenanceMarginRate = signal.maintenanceMarginRate
+                maintenanceMarginRate = signal.maintenanceMarginRate,
+                sizingMode = activeSizingMode,
+                fixedMarginUsdt = fixedMarginUsdt,
+                symbol = signal.symbol
             )
         )
     }

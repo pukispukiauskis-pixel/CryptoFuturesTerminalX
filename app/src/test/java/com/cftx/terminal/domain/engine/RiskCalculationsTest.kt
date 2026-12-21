@@ -258,4 +258,114 @@ class RiskCalculationsTest {
         assertEquals(LiquidationSafety.SAFE_ABOVE_SL, short1x.liquidationSafety)
         assertTrue(short1x.canConfirm)
     }
+
+    @Test
+    fun fixedUsdtMargin_calculatesNominalQtyAndEffectiveRiskToStopLoss() {
+        // $25 margin * 5x leverage = $125 nominal on SOLUSDT at $200 -> 0.625 SOL
+        // SL at $196 (-2% = $4 distance) -> risk = 0.625 * $4 = $2.50 (0.25% of $1,000 equity)
+        val result = RiskCalculations.evaluateIsolatedTrade(
+            IsolatedFuturesInput(
+                equityUsdt = 1_000.0,
+                availableBalanceUsdt = 500.0,
+                riskPercent = 1.0,
+                entryPrice = 200.0,
+                stopLossPrice = 196.0,
+                takeProfitPrice = 208.0,
+                leverage = 5,
+                direction = TradeDirection.LONG,
+                sizingMode = PositionSizingMode.FIXED_USDT,
+                fixedMarginUsdt = 25.0,
+                symbol = "SOLUSDT"
+            )
+        )
+
+        assertEquals(25.0, result.requiredMarginUsdt, 0.001)
+        assertEquals(125.0, result.notionalValueUsdt, 0.001)
+        assertEquals(0.625, result.positionSizeBase, 0.0001)
+        assertEquals(2.50, result.riskAmountUsdt, 0.001)
+        assertEquals(0.25, result.effectiveRiskPercent, 0.001)
+        assertTrue(result.hasSufficientMargin)
+        assertTrue(result.meetsExchangeMinimums)
+        assertTrue(result.isLiquidationSafe)
+        assertTrue(result.canConfirm)
+    }
+
+    @Test
+    fun fixedUsdtMargin_blocksWhenBelowBybitMinOrderQtyOrMinNotionalOrExceedsBalance() {
+        // 1. $10 margin * 5x = $50 notional on BTCUSDT ($90,000) -> 0.000555 BTC < 0.001 BTC minOrderQty
+        val belowMinQty = RiskCalculations.evaluateIsolatedTrade(
+            IsolatedFuturesInput(
+                equityUsdt = 1_000.0,
+                availableBalanceUsdt = 500.0,
+                riskPercent = 1.0,
+                entryPrice = 90_000.0,
+                stopLossPrice = 88_200.0,
+                takeProfitPrice = 93_600.0,
+                leverage = 5,
+                direction = TradeDirection.LONG,
+                sizingMode = PositionSizingMode.FIXED_USDT,
+                fixedMarginUsdt = 10.0,
+                symbol = "BTCUSDT"
+            )
+        )
+        assertFalse(belowMinQty.meetsExchangeMinimums)
+        assertFalse(belowMinQty.canConfirm)
+
+        // 2. $2 margin * 2x = $4 notional < $5 Bybit minNotional
+        val belowMinNotional = RiskCalculations.evaluateIsolatedTrade(
+            IsolatedFuturesInput(
+                equityUsdt = 1_000.0,
+                availableBalanceUsdt = 500.0,
+                riskPercent = 1.0,
+                entryPrice = 2.0,
+                stopLossPrice = 1.96,
+                takeProfitPrice = 2.08,
+                leverage = 2,
+                direction = TradeDirection.LONG,
+                sizingMode = PositionSizingMode.FIXED_USDT,
+                fixedMarginUsdt = 2.0,
+                symbol = "XRPUSDT"
+            )
+        )
+        assertFalse(belowMinNotional.meetsExchangeMinimums)
+        assertFalse(belowMinNotional.canConfirm)
+
+        // 3. $600 margin > $500 available balance -> blocked
+        val overBalance = RiskCalculations.evaluateIsolatedTrade(
+            IsolatedFuturesInput(
+                equityUsdt = 1_000.0,
+                availableBalanceUsdt = 500.0,
+                riskPercent = 1.0,
+                entryPrice = 200.0,
+                stopLossPrice = 196.0,
+                takeProfitPrice = 208.0,
+                leverage = 2,
+                direction = TradeDirection.LONG,
+                sizingMode = PositionSizingMode.FIXED_USDT,
+                fixedMarginUsdt = 600.0,
+                symbol = "SOLUSDT"
+            )
+        )
+        assertFalse(overBalance.hasSufficientMargin)
+        assertFalse(overBalance.canConfirm)
+
+        // 4. $25 margin * 50x on 2% SL -> liquidation before SL -> blocked
+        val unsafeLiq = RiskCalculations.evaluateIsolatedTrade(
+            IsolatedFuturesInput(
+                equityUsdt = 1_000.0,
+                availableBalanceUsdt = 500.0,
+                riskPercent = 1.0,
+                entryPrice = 200.0,
+                stopLossPrice = 196.0,
+                takeProfitPrice = 208.0,
+                leverage = 50,
+                direction = TradeDirection.LONG,
+                sizingMode = PositionSizingMode.FIXED_USDT,
+                fixedMarginUsdt = 25.0,
+                symbol = "SOLUSDT"
+            )
+        )
+        assertFalse(unsafeLiq.isLiquidationSafe)
+        assertFalse(unsafeLiq.canConfirm)
+    }
 }

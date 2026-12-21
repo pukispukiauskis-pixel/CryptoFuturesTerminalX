@@ -247,7 +247,8 @@ class BybitPrivateApiClient(
             equityUsdt = equityUsdt,
             availableBalanceUsdt = availableBalanceUsdt,
             riskPercent = riskPercent,
-            riskSettings = riskSettingsProvider()
+            riskSettings = riskSettingsProvider(),
+            symbol = symbol
         )
         if (safetyError != null) {
             return@withContext BybitApiResult.SafetyBlocked(safetyError)
@@ -467,7 +468,8 @@ class BybitPrivateApiClient(
             equityUsdt: Double,
             availableBalanceUsdt: Double,
             riskPercent: Double,
-            riskSettings: RiskSettings
+            riskSettings: RiskSettings,
+            symbol: String = ""
         ): String? {
             if (qtyBase <= 0.0 || entryPrice <= 0.0) {
                 return "Order blocked: invalid position size or entry price."
@@ -479,6 +481,19 @@ class BybitPrivateApiClient(
                 return "Order blocked: mandatory Stop-Loss is missing or invalid."
             }
 
+            val notional = qtyBase * entryPrice
+            if (notional < RiskCalculations.BYBIT_MIN_NOTIONAL_USDT) {
+                return "Order blocked: notional ($${"%.2f".format(Locale.US, notional)}) is below Bybit $${"%.0f".format(Locale.US, RiskCalculations.BYBIT_MIN_NOTIONAL_USDT)} minimum."
+            }
+            val minQty = RiskCalculations.minOrderQtyForSymbol(symbol)
+            if (minQty > 0.0 && qtyBase < minQty) {
+                return "Order blocked: qty ($qtyBase) is below Bybit minOrderQty ($minQty) for $symbol."
+            }
+            val requiredMargin = notional / leverage.coerceAtLeast(1).toDouble()
+            if (availableBalanceUsdt > 0.0 && requiredMargin > availableBalanceUsdt) {
+                return "Order blocked: required margin ($${"%.2f".format(Locale.US, requiredMargin)}) exceeds available balance."
+            }
+
             val eval = RiskCalculations.evaluateIsolatedTrade(
                 IsolatedFuturesInput(
                     equityUsdt = equityUsdt,
@@ -488,7 +503,8 @@ class BybitPrivateApiClient(
                     stopLossPrice = stopLossPrice,
                     takeProfitPrice = takeProfitPrice,
                     leverage = leverage,
-                    direction = direction
+                    direction = direction,
+                    symbol = symbol
                 )
             )
             if (riskSettings.blockUnsafeLiquidation && !eval.isLiquidationSafe) {
