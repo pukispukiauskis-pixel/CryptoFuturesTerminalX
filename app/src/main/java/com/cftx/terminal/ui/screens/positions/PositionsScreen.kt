@@ -42,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,6 +76,13 @@ fun PositionsScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
+    DisposableEffect(viewModel) {
+        viewModel.setScreenActive(true)
+        onDispose {
+            viewModel.setScreenActive(false)
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -83,8 +91,11 @@ fun PositionsScreen(
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 1. Compact Equity / Available / Margin Summary + Funding Rate Tracker (NO Reset button)
-        DeskAccountAndFundingCard(uiState = uiState)
+        // 1. Compact Equity / Available / Margin Summary + Funding Rate Tracker + Manual Sync Button
+        DeskAccountAndFundingCard(
+            uiState = uiState,
+            onSyncNow = viewModel::forceSyncNow
+        )
 
         // 2. TradingView Lightweight Charts 1h Live Candlestick Chart
         LiveCandlestickChartCard(
@@ -200,7 +211,10 @@ fun PositionsScreen(
 }
 
 @Composable
-private fun DeskAccountAndFundingCard(uiState: PositionsUiState) {
+private fun DeskAccountAndFundingCard(
+    uiState: PositionsUiState,
+    onSyncNow: () -> Unit
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -311,13 +325,13 @@ private fun DeskAccountAndFundingCard(uiState: PositionsUiState) {
         HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
         Spacer(modifier = Modifier.height(8.dp))
 
-        // FUNDING RATE TRACKER with live 8h countdown
+        // FUNDING RATE TRACKER with live 8h countdown + Bybit Sync button
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "FUNDING RATE TRACKER",
                     color = CftxColors.TextSecondary,
@@ -353,6 +367,39 @@ private fun DeskAccountAndFundingCard(uiState: PositionsUiState) {
                         fontWeight = FontWeight.Medium
                     )
                 }
+            }
+
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(CftxColors.AccentPurple.copy(alpha = 0.16f))
+                    .border(1.dp, CftxColors.AccentPurple.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
+                    .clickable(enabled = !uiState.isSyncingPositions, onClick = onSyncNow)
+                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                if (uiState.isSyncingPositions) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.6.dp,
+                        color = CftxColors.AccentPurpleBright
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Outlined.Refresh,
+                        contentDescription = "Sync Positions with Bybit",
+                        tint = CftxColors.AccentPurpleBright,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+                Text(
+                    text = if (uiState.isSyncingPositions) "SYNCING" else "SYNC",
+                    color = CftxColors.TextPrimary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.5.sp
+                )
             }
         }
     }

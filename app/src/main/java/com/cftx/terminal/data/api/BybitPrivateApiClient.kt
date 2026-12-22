@@ -60,6 +60,19 @@ data class BybitOpenPosition(
     val unrealizedPnlUsdt: Double
 )
 
+data class BybitClosedPnlRecord(
+    val orderId: String,
+    val symbol: String,
+    val side: String,
+    val qty: Double,
+    val avgEntryPrice: Double,
+    val avgExitPrice: Double,
+    val closedPnl: Double,
+    val leverage: Int,
+    val updatedTimeMs: Long,
+    val createdTimeMs: Long
+)
+
 sealed interface BybitApiResult<out T> {
     data class Success<T>(val data: T) : BybitApiResult<T>
     data class MissingApiKeys(
@@ -156,6 +169,28 @@ class BybitPrivateApiClient(
         val response = executeSignedGet("/v5/position/list", query, creds)
         when (response) {
             is BybitApiResult.Success -> parseOpenPositions(response.data)
+            is BybitApiResult.ApiError -> response
+            is BybitApiResult.MissingApiKeys -> response
+            is BybitApiResult.SafetyBlocked -> response
+        }
+    }
+
+    /**
+     * GET /v5/position/closed-pnl?category=linear&symbol=<SYMBOL>&limit=5
+     */
+    suspend fun getClosedPnl(
+        symbol: String,
+        limit: Int = 5
+    ): BybitApiResult<List<BybitClosedPnlRecord>> = withContext(Dispatchers.IO) {
+        val creds = credentialsProvider.getCredentials()
+            ?: return@withContext BybitApiResult.MissingApiKeys()
+
+        val cleanSymbol = symbol.trim().uppercase(Locale.US)
+        val clampedLimit = limit.coerceIn(1, 50)
+        val query = "category=linear&symbol=$cleanSymbol&limit=$clampedLimit"
+        val response = executeSignedGet("/v5/position/closed-pnl", query, creds)
+        when (response) {
+            is BybitApiResult.Success -> parseClosedPnl(response.data)
             is BybitApiResult.ApiError -> response
             is BybitApiResult.MissingApiKeys -> response
             is BybitApiResult.SafetyBlocked -> response
@@ -550,9 +585,16 @@ class BybitPrivateApiClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         const val RET_CODE_PARAM_ERROR = 10001
         const val RET_CODE_UNIFIED_FORBIDDEN = 100028
+        const val RET_CODE_POSITION_ZERO = 110017
         const val RET_CODE_MARGIN_MODE_NOT_MODIFIED = 110026
         const val RET_CODE_LEVERAGE_NOT_MODIFIED = 110043
         private const val RET_CODE_TRADING_STOP_NOT_MODIFIED = 34040
+
+        fun isPositionZeroError(retCode: Int?, message: String? = null): Boolean {
+            if (retCode == RET_CODE_POSITION_ZERO) return true
+            val lower = message?.lowercase(Locale.US).orEmpty()
+            return lower.contains("current position is zero")
+        }
 
         internal fun hedgePositionIdxFor(direction: String): Int {
             return if (direction.equals("SHORT", ignoreCase = true) ||
@@ -744,6 +786,50 @@ class BybitPrivateApiClient(
                 BybitApiResult.Success(result)
             }.getOrElse { ex ->
                 BybitApiResult.ApiError(message = "Failed to parse open positions: ${ex.message}")
+            }
+        }
+
+        internal fun parseClosedPnl(json: JSONObject): BybitApiResult<List<BybitClosedPnlRecord>> {
+            return runCatching {
+                val list = json.optJSONObject("result")?.optJSONArray("list")
+                    ?: return BybitApiResult.Success(emptyList())
+
+                val result = mutableListOf<BybitClosedPnlRecord>()
+                for (i in 0 until list.length()) {
+                    val o = list.optJSONObject(i) ?: continue
+                    val symbol = o.optString("symbol").trim()
+                    if (symbol.isEmpty()) continue
+
+                    val orderId = o.optString("orderId")
+                    val side = o.optString("side")
+                    val qty = o.optString("qty").toDoubleOrNull()
+                        ?: o.optString("closedSize").toDoubleOrNull()
+                        ?: 0.0
+                    val avgEntryPrice = o.optString("avgEntryPrice").toDoubleOrNull() ?: 0.0
+                    val avgExitPrice = o.optString("avgExitPrice").toDoubleOrNull() ?: 0.0
+                    val closedPnl = o.optString("closedPnl").toDoubleOrNull() ?: 0.0
+                    val leverage = o.optString("leverage").toDoubleOrNull()?.toInt() ?: 1
+                    val updatedTimeMs = o.optString("updatedTime").toLongOrNull() ?: 0L
+                    val createdTimeMs = o.optString("createdTime").toLongOrNull() ?: updatedTimeMs
+
+                    result.add(
+                        BybitClosedPnlRecord(
+                            orderId = orderId,
+                            symbol = symbol,
+                            side = side,
+                            qty = qty,
+                            avgEntryPrice = avgEntryPrice,
+                            avgExitPrice = avgExitPrice,
+                            closedPnl = closedPnl,
+                            leverage = leverage,
+                            updatedTimeMs = updatedTimeMs,
+                            createdTimeMs = createdTimeMs
+                        )
+                    )
+                }
+                BybitApiResult.Success(result.sortedByDescending { it.updatedTimeMs })
+            }.getOrElse { ex ->
+                BybitApiResult.ApiError(message = "Failed to parse closed PnL: ${ex.message}")
             }
         }
 

@@ -1,0 +1,222 @@
+package com.cftx.terminal.data.api
+
+import com.cftx.terminal.data.local.PositionEntity
+import com.cftx.terminal.data.local.TradeJournalEntity
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PositionSyncTest {
+
+    private class FakeLocalPositionStore(
+        initialPositions: List<PositionEntity> = emptyList(),
+        initialJournals: Map<String, TradeJournalEntity> = emptyMap()
+    ) : LocalPositionStore {
+        val positions = linkedMapOf<String, PositionEntity>().apply {
+            initialPositions.forEach { put(it.id, it) }
+        }
+        val journals = initialJournals.toMutableMap()
+
+        override suspend fun getAllPositionsOnce(): List<PositionEntity> = positions.values.toList()
+
+        override suspend fun getJournalOnce(positionKey: String): TradeJournalEntity? = journals[positionKey]
+
+        override suspend fun upsertPosition(position: PositionEntity) {
+            positions[position.id] = position
+        }
+
+        override suspend fun updatePosition(position: PositionEntity) {
+            positions[position.id] = position
+        }
+
+        fun openPositions(): List<PositionEntity> = positions.values.filter { it.isOpen }
+        fun closedPositions(): List<PositionEntity> = positions.values.filter { !it.isOpen }
+    }
+
+    private class FakeBybitRemoteSource(
+        var hasCreds: Boolean = true,
+        var openPositionsResult: BybitApiResult<List<BybitOpenPosition>> = BybitApiResult.Success(emptyList()),
+        var closedPnlBySymbol: Map<String, BybitApiResult<List<BybitClosedPnlRecord>>> = emptyMap()
+    ) : BybitPositionRemoteSource {
+        val closedPnlQueriedSymbols = mutableListOf<String>()
+
+        override fun hasCredentials(): Boolean = hasCreds
+
+        override suspend fun getOpenPositions(): BybitApiResult<List<BybitOpenPosition>> = openPositionsResult
+
+        override suspend fun getClosedPnl(symbol: String, limit: Int): BybitApiResult<List<BybitClosedPnlRecord>> {
+            closedPnlQueriedSymbols.add(symbol)
+            return closedPnlBySymbol[symbol] ?: BybitApiResult.Success(emptyList())
+        }
+    }
+
+    private fun sampleOpenEthPosition(): PositionEntity {
+        return PositionEntity(
+            id = "order_eth_001",
+            symbol = "ETHUSDT",
+            baseAsset = "ETH",
+            direction = "LONG",
+            leverage = 5,
+            marginMode = "Isolated",
+            entryPrice = 3200.0,
+            sizeBase = 0.05,
+            marginUsdt = 32.0,
+            stopLossPrice = 3175.0,
+            tp1Price = 3237.5,
+            tp2Price = 3262.5,
+            tp3Price = 3300.0,
+            liquidationPrice = 2580.0,
+            riskPercent = 1.0,
+            riskAmountUsdt = 1.25,
+            riskRewardRatio = 2.5,
+            isOpen = true,
+            openedAtMs = 1_700_000_000_000L
+        )
+    }
+
+    @Test
+    fun emptyPositionList_clearsLocalGhostPositionAndSavesClosedPnlToHistory() = runBlocking {
+        val ethLocal = sampleOpenEthPosition()
+        val store = FakeLocalPositionStore(
+            initialPositions = listOf(ethLocal),
+            initialJournals = mapOf(
+                ethLocal.id to TradeJournalEntity(
+                    positionKey = ethLocal.id,
+                    symbol = "ETHUSDT",
+                    selectedTagsCsv = "Trend Pullback|Key Support",
+                    note = "4h uptrend retest",
+                    updatedAtMs = 1_700_000_050_000L
+                )
+            )
+        )
+        val closedRecord = BybitClosedPnlRecord(
+            orderId = "bybit_close_999",
+            symbol = "ETHUSDT",
+            side = "Sell",
+            qty = 0.05,
+            avgEntryPrice = 3200.0,
+            avgExitPrice = 3175.0,
+            closedPnl = -1.32,
+            leverage = 5,
+            updatedTimeMs = 1_700_000_900_000L,
+            createdTimeMs = 1_700_000_890_000L
+        )
+        val remote = FakeBybitRemoteSource(
+            openPositionsResult = BybitApiResult.Success(emptyList()),
+            closedPnlBySymbol = mapOf("ETHUSDT" to BybitApiResult.Success(listOf(closedRecord)))
+        )
+
+        val engine = PositionSyncEngine(remoteSource = remote, localStore = store)
+        val report = engine.syncWithExchange(equityUsdtHint = 500.0, nowMs = 1_700_001_000_000L)
+
+        // (a) Active local position is immediately cleared
+        assertEquals(0, report.syncedOpenCount)
+        assertTrue(store.openPositions().isEmpty())
+
+        // (b) /v5/position/closed-pnl was fetched and real exit/PnL saved in History
+        assertEquals(listOf("ETHUSDT"), remote.closedPnlQueriedSymbols)
+        val historyList = store.closedPositions()
+        assertEquals(1, historyList.size)
+        val archived = historyList.first()
+        assertFalse(archived.isOpen)
+        assertEquals(3175.0, archived.exitPrice ?: 0.0, 0.0001)
+        assertEquals(-1.32, archived.realizedPnlUsdt ?: 0.0, 0.0001)
+        assertEquals(1_700_000_900_000L, archived.closedAtMs)
+        assertEquals("SL", archived.closeReason)
+        assertEquals("Trend Pullback|Key Support", archived.journalTagsCsv)
+        assertEquals("4h uptrend retest", archived.journalNote)
+
+        // User notification banner matches expected format
+        assertEquals(1, report.closedOnExchange.size)
+        val banner = report.closedOnExchange.first().formatBanner()
+        assertEquals("ETHUSDT pozicija uždaryta biržoje (SL): -1.32 USDT", banner)
+    }
+
+    @Test
+    fun error110017_triggersSyncAndClearsLocalPositionIntoHistory() = runBlocking {
+        assertTrue(BybitPrivateApiClient.isPositionZeroError(110017, "current position is zero"))
+        assertTrue(BybitPrivateApiClient.isPositionZeroError(null, "Bybit Error: Current position is zero"))
+        assertFalse(BybitPrivateApiClient.isPositionZeroError(10001, "invalid qty"))
+
+        val ethLocal = sampleOpenEthPosition()
+        val store = FakeLocalPositionStore(initialPositions = listOf(ethLocal))
+        val closedRecord = BybitClosedPnlRecord(
+            orderId = "bybit_tp_123",
+            symbol = "ETHUSDT",
+            side = "Sell",
+            qty = 0.05,
+            avgEntryPrice = 3200.0,
+            avgExitPrice = 3262.5,
+            closedPnl = 2.98,
+            leverage = 5,
+            updatedTimeMs = 1_700_002_000_000L,
+            createdTimeMs = 1_700_001_990_000L
+        )
+        val remote = FakeBybitRemoteSource(
+            openPositionsResult = BybitApiResult.Success(emptyList()),
+            closedPnlBySymbol = mapOf("ETHUSDT" to BybitApiResult.Success(listOf(closedRecord)))
+        )
+
+        val engine = PositionSyncEngine(remoteSource = remote, localStore = store)
+        val report = engine.handlePositionZero110017(
+            targetPosition = ethLocal,
+            equityUsdtHint = 500.0,
+            nowMs = 1_700_002_100_000L
+        )
+
+        assertTrue(store.openPositions().isEmpty())
+        assertEquals(1, store.closedPositions().size)
+        val archived = store.closedPositions().first()
+        assertEquals(3262.5, archived.exitPrice ?: 0.0, 0.0001)
+        assertEquals(2.98, archived.realizedPnlUsdt ?: 0.0, 0.0001)
+        assertEquals("TP2", archived.closeReason)
+        assertEquals("ETHUSDT pozicija uždaryta biržoje (TP2): +2.98 USDT", report.closedOnExchange.first().formatBanner())
+    }
+
+    @Test
+    fun parseClosedPnl_parsesBybitV5JsonResponseCorrectly() {
+        val sampleJson = JSONObject(
+            """
+            {
+              "retCode": 0,
+              "retMsg": "OK",
+              "result": {
+                "category": "linear",
+                "list": [
+                  {
+                    "symbol": "ETHUSDT",
+                    "orderId": "abc-123",
+                    "side": "Sell",
+                    "qty": "0.05",
+                    "avgEntryPrice": "3200.5",
+                    "avgExitPrice": "3174.1",
+                    "closedPnl": "-1.4125",
+                    "leverage": "5",
+                    "createdTime": "1700000800000",
+                    "updatedTime": "1700000900000"
+                  }
+                ]
+              }
+            }
+            """.trimIndent()
+        )
+
+        val parsed = BybitPrivateApiClient.parseClosedPnl(sampleJson)
+        assertTrue(parsed is BybitApiResult.Success)
+        val records = (parsed as BybitApiResult.Success).data
+        assertEquals(1, records.size)
+        val rec = records.first()
+        assertEquals("ETHUSDT", rec.symbol)
+        assertEquals("Sell", rec.side)
+        assertEquals(0.05, rec.qty, 0.0001)
+        assertEquals(3200.5, rec.avgEntryPrice, 0.0001)
+        assertEquals(3174.1, rec.avgExitPrice, 0.0001)
+        assertEquals(-1.4125, rec.closedPnl, 0.0001)
+        assertEquals(1700000900000L, rec.updatedTimeMs)
+        assertNotNull(rec.orderId)
+    }
+}

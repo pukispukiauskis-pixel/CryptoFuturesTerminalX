@@ -4,10 +4,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.cftx.terminal.data.api.BybitApiClient
+import com.cftx.terminal.data.api.BybitApiPositionRemoteSource
 import com.cftx.terminal.data.api.BybitMarketClient
 import com.cftx.terminal.data.api.BybitPrivateApiClient
 import com.cftx.terminal.data.api.BybitPublicWebSocket
 import com.cftx.terminal.data.api.MarketStreamState
+import com.cftx.terminal.data.api.PositionSyncEngine
+import com.cftx.terminal.data.api.RoomLocalPositionStore
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.local.SignalAlertStore
@@ -86,14 +89,31 @@ class MainTerminalViewModel(
     private val _signalSelectionRequest = MutableStateFlow<SignalSelectionRequest?>(null)
     val signalSelectionRequest: StateFlow<SignalSelectionRequest?> = _signalSelectionRequest.asStateFlow()
 
+    private val startupPositionSyncEngine = PositionSyncEngine(
+        remoteSource = BybitApiPositionRemoteSource(bybitPrivateApiClient),
+        localStore = RoomLocalPositionStore(tradeJournalDao)
+    )
+
     init {
         bybitPublicWebSocket.connect()
         refreshConnectionHealth()
         checkForAppUpdateSilently()
+        syncPositionsOnStartup()
+    }
+
+    private fun syncPositionsOnStartup() {
+        viewModelScope.launch {
+            if (bybitPrivateApiClient.hasCredentials()) {
+                startupPositionSyncEngine.syncWithExchange()
+            }
+        }
     }
 
     fun selectTab(tab: TerminalTab) {
         _uiState.update { it.copy(selectedTab = tab) }
+        if (tab == TerminalTab.HISTORY || tab == TerminalTab.POSITIONS) {
+            syncPositionsOnStartup()
+        }
     }
 
     fun openApiKeysDialog() {
