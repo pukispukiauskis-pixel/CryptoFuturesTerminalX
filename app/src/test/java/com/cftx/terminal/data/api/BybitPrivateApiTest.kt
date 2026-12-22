@@ -391,7 +391,66 @@ class BybitPrivateApiTest {
         )
 
         assertTrue(result is BybitApiResult.ApiError)
-        assertEquals(10003, (result as BybitApiResult.ApiError).retCode)
+        val err = result as BybitApiResult.ApiError
+        assertEquals(10003, err.retCode)
+        assertEquals("/v5/account/set-margin-mode", err.endpoint)
+        assertTrue(err.message.contains("Bybit Error [/v5/account/set-margin-mode]:"))
         assertFalse("Should not proceed to /v5/order/create after fatal auth error", calledPaths.contains("/v5/order/create"))
+    }
+
+    @Test
+    fun utaOrderFlow_100028OnSetLeverageIsNonBlockingAndOrderErrorIncludesEndpointPath() = runBlocking {
+        val calledPaths = mutableListOf<String>()
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                calledPaths.add(path)
+                val bodyJson = when (path) {
+                    "/v5/account/set-margin-mode" ->
+                        """{"retCode":100028,"retMsg":"The API is forbidden for unified account"}"""
+                    "/v5/position/set-leverage" ->
+                        """{"retCode":100028,"retMsg":"The API is forbidden for unified account"}"""
+                    "/v5/order/create" ->
+                        """{"retCode":110007,"retMsg":"ab not enough for new order"}"""
+                    else ->
+                        """{"retCode":-1,"retMsg":"Unexpected $path"}"""
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(bodyJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val client = BybitPrivateApiClient(
+            credentialsProvider = { BybitCredentials("KEY", "SECRET") },
+            riskSettingsProvider = { RiskSettings(defaultLeverage = 5, maxLeverage = 20) },
+            baseUrl = "https://api.bybit.com",
+            httpClient = mockHttp
+        )
+
+        val result = client.openIsolatedPosition(
+            symbol = "SOLUSDT",
+            direction = TradeDirection.LONG,
+            leverage = 5,
+            qtyBase = 0.5,
+            entryPrice = 200.0,
+            stopLossPrice = 196.0,
+            takeProfitPrice = 208.0,
+            equityUsdt = 1_000.0,
+            availableBalanceUsdt = 500.0,
+            riskPercent = 1.0
+        )
+
+        assertTrue(calledPaths.contains("/v5/order/create"))
+        assertTrue(result is BybitApiResult.ApiError)
+        val err = result as BybitApiResult.ApiError
+        assertEquals("/v5/order/create", err.endpoint)
+        assertEquals(110007, err.retCode)
+        assertTrue(err.message.contains("Bybit Error [/v5/order/create]: ab not enough for new order (code 110007)"))
     }
 }

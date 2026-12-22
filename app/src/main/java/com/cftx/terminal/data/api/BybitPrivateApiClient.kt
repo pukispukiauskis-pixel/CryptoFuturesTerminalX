@@ -68,7 +68,8 @@ sealed interface BybitApiResult<out T> {
     data class SafetyBlocked(val reason: String) : BybitApiResult<Nothing>
     data class ApiError(
         val retCode: Int? = null,
-        val message: String
+        val message: String,
+        val endpoint: String? = null
     ) : BybitApiResult<Nothing>
 }
 
@@ -186,19 +187,20 @@ class BybitPrivateApiClient(
             path = "/v5/account/set-margin-mode",
             jsonBody = utaMarginBody,
             creds = creds,
-            acceptedRetCodes = setOf(0, RET_CODE_MARGIN_MODE_NOT_MODIFIED, RET_CODE_UNIFIED_FORBIDDEN)
+            acceptedRetCodes = setOf(0, RET_CODE_MARGIN_MODE_NOT_MODIFIED)
         )
         if (marginRes is BybitApiResult.ApiError) {
             if (isFatalAuthOrRateError(marginRes.retCode)) {
                 return@withContext marginRes
             }
-            // Non-critical margin-mode responses (already isolated, active position preventing switch,
-            // or 100028) are safely skipped so order placement is not blocked.
+            // Non-critical margin-mode responses (100028 unified account forbidden, already isolated,
+            // active position preventing switch, etc.) are logged and never block /v5/order/create.
+            logPreOrderWarning("/v5/account/set-margin-mode", marginRes.retCode, marginRes.message)
         } else if (marginRes is BybitApiResult.MissingApiKeys || marginRes is BybitApiResult.SafetyBlocked) {
             return@withContext marginRes
         }
 
-        // Step 2: Set symbol leverage (safely ignores 110043 "Set leverage not modified")
+        // Step 2: Set symbol leverage (safely skips 110043 "not modified" and 100028 on UTA)
         val levBody = JSONObject().apply {
             put("category", "linear")
             put("symbol", symbol)
@@ -215,7 +217,10 @@ class BybitPrivateApiClient(
         when (levRes) {
             is BybitApiResult.Success -> BybitApiResult.Success(Unit)
             is BybitApiResult.ApiError -> {
-                if (isNonFatalLeverageError(levRes.retCode, levRes.message)) {
+                if (levRes.retCode == RET_CODE_UNIFIED_FORBIDDEN ||
+                    isNonFatalLeverageError(levRes.retCode, levRes.message)
+                ) {
+                    logPreOrderWarning("/v5/position/set-leverage", levRes.retCode, levRes.message)
                     BybitApiResult.Success(Unit)
                 } else {
                     levRes
@@ -401,7 +406,7 @@ class BybitPrivateApiClient(
             .header("X-BAPI-SIGN", signature)
             .build()
 
-        return executeRequest(request, acceptedRetCodes = setOf(0))
+        return executeRequest(request, path = path, acceptedRetCodes = setOf(0))
     }
 
     private fun executeSignedPost(
@@ -427,11 +432,12 @@ class BybitPrivateApiClient(
             .header("X-BAPI-SIGN", signature)
             .build()
 
-        return executeRequest(request, acceptedRetCodes)
+        return executeRequest(request, path = path, acceptedRetCodes = acceptedRetCodes)
     }
 
     private fun executeRequest(
         request: Request,
+        path: String,
         acceptedRetCodes: Set<Int>
     ): BybitApiResult<JSONObject> {
         return runCatching {
@@ -440,19 +446,34 @@ class BybitPrivateApiClient(
                 if (!response.isSuccessful) {
                     return BybitApiResult.ApiError(
                         retCode = response.code,
-                        message = "Bybit HTTP ${response.code}"
+                        message = "Bybit Error [$path]: HTTP ${response.code}",
+                        endpoint = path
                     )
                 }
                 val json = JSONObject(rawBody)
                 val retCode = json.optInt("retCode", -1)
                 if (retCode !in acceptedRetCodes) {
                     val retMsg = json.optString("retMsg", "Bybit request rejected").ifBlank { "Bybit error $retCode" }
-                    return BybitApiResult.ApiError(retCode = retCode, message = "$retMsg (code $retCode)")
+                    return BybitApiResult.ApiError(
+                        retCode = retCode,
+                        message = "Bybit Error [$path]: $retMsg (code $retCode)",
+                        endpoint = path
+                    )
                 }
                 BybitApiResult.Success(json)
             }
         }.getOrElse { ex ->
-            BybitApiResult.ApiError(message = ex.message ?: "Network error contacting Bybit Mainnet")
+            BybitApiResult.ApiError(
+                message = "Bybit Error [$path]: ${ex.message ?: "Network error"}",
+                endpoint = path
+            )
+        }
+    }
+
+    private fun logPreOrderWarning(path: String, retCode: Int?, message: String) {
+        // Never logs API keys, secrets, or signatures — only endpoint path and non-fatal retCode
+        runCatching {
+            android.util.Log.w("CftxBybitApi", "Non-fatal pre-order warning [$path] retCode=$retCode: $message")
         }
     }
 

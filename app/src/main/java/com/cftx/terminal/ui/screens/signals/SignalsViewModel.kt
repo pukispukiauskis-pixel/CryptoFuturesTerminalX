@@ -496,7 +496,7 @@ class SignalsViewModel(
                 is BybitApiResult.ApiError -> {
                     _uiState.update {
                         it.copy(
-                            actionBanner = "Bybit balance sync: ${res.message}",
+                            actionBanner = res.message,
                             actionBannerIsError = true
                         )
                     }
@@ -876,7 +876,7 @@ class SignalsViewModel(
                 is BybitApiResult.ApiError -> {
                     _uiState.update {
                         it.copy(
-                            actionBanner = "Bybit Order Error: ${result.message}",
+                            actionBanner = result.message,
                             actionBannerIsError = true
                         )
                     }
