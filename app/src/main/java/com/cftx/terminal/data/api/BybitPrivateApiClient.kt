@@ -279,20 +279,27 @@ class BybitPrivateApiClient(
         }
 
         val side = if (direction == TradeDirection.LONG) "Buy" else "Sell"
-        val orderBody = JSONObject().apply {
-            put("category", "linear")
-            put("symbol", symbol)
-            put("side", side)
-            put("orderType", "Market")
-            put("qty", formatOrderQty(symbol, qtyBase))
-            put("timeInForce", "IOC")
-            put("stopLoss", formatOrderPrice(slPrice))
-            put("takeProfit", formatOrderPrice(takeProfitPrice))
-            put("tpslMode", "Full")
-            put("positionIdx", 0)
-        }.toString()
+        val hedgePositionIdx = hedgePositionIdxFor(direction.name)
+        val res = executePostWithPositionIdxFallback(
+            path = "/v5/order/create",
+            creds = creds,
+            hedgePositionIdx = hedgePositionIdx
+        ) { positionIdx ->
+            JSONObject().apply {
+                put("category", "linear")
+                put("symbol", symbol)
+                put("side", side)
+                put("orderType", "Market")
+                put("qty", formatOrderQty(symbol, qtyBase))
+                put("timeInForce", "IOC")
+                put("stopLoss", formatOrderPrice(slPrice))
+                put("takeProfit", formatOrderPrice(takeProfitPrice))
+                put("tpslMode", "Full")
+                put("positionIdx", positionIdx)
+            }.toString()
+        }
 
-        when (val res = executeSignedPost("/v5/order/create", orderBody, creds)) {
+        when (res) {
             is BybitApiResult.Success -> {
                 val orderId = res.data.optJSONObject("result")?.optString("orderId", "").orEmpty()
                 BybitApiResult.Success(orderId.ifBlank { "SUBMITTED" })
@@ -320,19 +327,26 @@ class BybitPrivateApiClient(
         }
 
         val closeSide = if (currentDirection.equals("LONG", ignoreCase = true)) "Sell" else "Buy"
-        val body = JSONObject().apply {
-            put("category", "linear")
-            put("symbol", symbol)
-            put("side", closeSide)
-            put("orderType", "Market")
-            put("qty", formatOrderQty(symbol, qtyBase))
-            put("timeInForce", "IOC")
-            put("reduceOnly", true)
-            put("closeOnTrigger", true)
-            put("positionIdx", 0)
-        }.toString()
+        val hedgePositionIdx = hedgePositionIdxFor(currentDirection)
+        val res = executePostWithPositionIdxFallback(
+            path = "/v5/order/create",
+            creds = creds,
+            hedgePositionIdx = hedgePositionIdx
+        ) { positionIdx ->
+            JSONObject().apply {
+                put("category", "linear")
+                put("symbol", symbol)
+                put("side", closeSide)
+                put("orderType", "Market")
+                put("qty", formatOrderQty(symbol, qtyBase))
+                put("timeInForce", "IOC")
+                put("reduceOnly", true)
+                put("closeOnTrigger", true)
+                put("positionIdx", positionIdx)
+            }.toString()
+        }
 
-        when (val res = executeSignedPost("/v5/order/create", body, creds)) {
+        when (res) {
             is BybitApiResult.Success -> {
                 val orderId = res.data.optJSONObject("result")?.optString("orderId", "").orEmpty()
                 BybitApiResult.Success(orderId.ifBlank { "CLOSED" })
@@ -350,7 +364,8 @@ class BybitPrivateApiClient(
     suspend fun setTradingStop(
         symbol: String,
         stopLossPrice: Double? = null,
-        takeProfitPrice: Double? = null
+        takeProfitPrice: Double? = null,
+        direction: String? = null
     ): BybitApiResult<Unit> = withContext(Dispatchers.IO) {
         val creds = credentialsProvider.getCredentials()
             ?: return@withContext BybitApiResult.MissingApiKeys()
@@ -359,28 +374,82 @@ class BybitPrivateApiClient(
             return@withContext BybitApiResult.ApiError(message = "Specify Stop-Loss or Take-Profit price.")
         }
 
-        val body = JSONObject().apply {
-            put("category", "linear")
-            put("symbol", symbol)
-            put("tpslMode", "Full")
-            put("positionIdx", 0)
-            stopLossPrice?.let { put("stopLoss", formatOrderPrice(it)) }
-            takeProfitPrice?.let { put("takeProfit", formatOrderPrice(it)) }
-        }.toString()
+        val accepted = setOf(0, RET_CODE_TRADING_STOP_NOT_MODIFIED)
+        val buildBody: (Int) -> String = { positionIdx ->
+            JSONObject().apply {
+                put("category", "linear")
+                put("symbol", symbol)
+                put("tpslMode", "Full")
+                put("positionIdx", positionIdx)
+                stopLossPrice?.let { put("stopLoss", formatOrderPrice(it)) }
+                takeProfitPrice?.let { put("takeProfit", formatOrderPrice(it)) }
+            }.toString()
+        }
 
-        when (
-            val res = executeSignedPost(
+        val res = if (!direction.isNullOrBlank()) {
+            executePostWithPositionIdxFallback(
                 path = "/v5/position/trading-stop",
-                jsonBody = body,
                 creds = creds,
-                acceptedRetCodes = setOf(0, RET_CODE_TRADING_STOP_NOT_MODIFIED)
+                hedgePositionIdx = hedgePositionIdxFor(direction),
+                acceptedRetCodes = accepted,
+                bodyBuilder = buildBody
             )
-        ) {
+        } else {
+            val first = executeSignedPost("/v5/position/trading-stop", buildBody(0), creds, accepted)
+            if (first is BybitApiResult.ApiError && isPositionIdxMismatchError(first.retCode, first.message)) {
+                val tryLong = executeSignedPost("/v5/position/trading-stop", buildBody(1), creds, accepted)
+                if (tryLong is BybitApiResult.Success) {
+                    tryLong
+                } else {
+                    executeSignedPost("/v5/position/trading-stop", buildBody(2), creds, accepted)
+                }
+            } else {
+                first
+            }
+        }
+
+        when (res) {
             is BybitApiResult.Success -> BybitApiResult.Success(Unit)
             is BybitApiResult.ApiError -> res
             is BybitApiResult.MissingApiKeys -> res
             is BybitApiResult.SafetyBlocked -> res
         }
+    }
+
+    /**
+     * Sends request with positionIdx = 0 (One-Way Mode) first.
+     * If Bybit rejects with code 10001 ("position idx not match position mode"),
+     * automatically retries with Hedge Mode index (1 = LONG/Buy, 2 = SHORT/Sell).
+     */
+    private fun executePostWithPositionIdxFallback(
+        path: String,
+        creds: BybitCredentials,
+        hedgePositionIdx: Int,
+        acceptedRetCodes: Set<Int> = setOf(0),
+        bodyBuilder: (positionIdx: Int) -> String
+    ): BybitApiResult<JSONObject> {
+        val oneWayResult = executeSignedPost(
+            path = path,
+            jsonBody = bodyBuilder(0),
+            creds = creds,
+            acceptedRetCodes = acceptedRetCodes
+        )
+        if (oneWayResult is BybitApiResult.ApiError &&
+            isPositionIdxMismatchError(oneWayResult.retCode, oneWayResult.message)
+        ) {
+            logPreOrderWarning(
+                path = path,
+                retCode = oneWayResult.retCode,
+                message = "One-Way positionIdx=0 rejected; retrying Hedge Mode positionIdx=$hedgePositionIdx"
+            )
+            return executeSignedPost(
+                path = path,
+                jsonBody = bodyBuilder(hedgePositionIdx),
+                creds = creds,
+                acceptedRetCodes = acceptedRetCodes
+            )
+        }
+        return oneWayResult
     }
 
     private fun executeSignedGet(
@@ -479,10 +548,27 @@ class BybitPrivateApiClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        const val RET_CODE_PARAM_ERROR = 10001
         const val RET_CODE_UNIFIED_FORBIDDEN = 100028
         const val RET_CODE_MARGIN_MODE_NOT_MODIFIED = 110026
         const val RET_CODE_LEVERAGE_NOT_MODIFIED = 110043
         private const val RET_CODE_TRADING_STOP_NOT_MODIFIED = 34040
+
+        internal fun hedgePositionIdxFor(direction: String): Int {
+            return if (direction.equals("SHORT", ignoreCase = true) ||
+                direction.equals("Sell", ignoreCase = true)
+            ) {
+                2
+            } else {
+                1
+            }
+        }
+
+        internal fun isPositionIdxMismatchError(retCode: Int?, message: String?): Boolean {
+            if (retCode != RET_CODE_PARAM_ERROR) return false
+            val lower = message?.lowercase(Locale.US).orEmpty()
+            return lower.contains("position idx not match position mode")
+        }
 
         private val FATAL_AUTH_AND_RATE_CODES = setOf(
             10003, // Invalid api_key

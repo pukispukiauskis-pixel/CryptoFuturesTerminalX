@@ -453,4 +453,113 @@ class BybitPrivateApiTest {
         assertEquals(110007, err.retCode)
         assertTrue(err.message.contains("Bybit Error [/v5/order/create]: ab not enough for new order (code 110007)"))
     }
+
+    @Test
+    fun hedgeModeFallback_retriesWithPositionIdx1ForLongAnd2ForShortOn10001() = runBlocking {
+        val observedPositionIdx = mutableListOf<Pair<String, Int>>()
+
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                val sink = okio.Buffer()
+                req.body?.writeTo(sink)
+                val reqJson = JSONObject(sink.readUtf8().ifBlank { "{}" })
+
+                val respJson = when (path) {
+                    "/v5/account/set-margin-mode", "/v5/position/set-leverage" ->
+                        """{"retCode":0,"retMsg":"OK"}"""
+                    "/v5/order/create", "/v5/position/trading-stop" -> {
+                        val idx = reqJson.optInt("positionIdx", -1)
+                        observedPositionIdx.add(path to idx)
+                        if (idx == 0) {
+                            """{"retCode":10001,"retMsg":"position idx not match position mode"}"""
+                        } else {
+                            """{"retCode":0,"retMsg":"OK","result":{"orderId":"hedge_ok_$idx"}}"""
+                        }
+                    }
+                    else -> """{"retCode":-1,"retMsg":"Unexpected $path"}"""
+                }
+
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(respJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val client = BybitPrivateApiClient(
+            credentialsProvider = { BybitCredentials("KEY", "SECRET") },
+            riskSettingsProvider = { RiskSettings(defaultLeverage = 5, maxLeverage = 20) },
+            baseUrl = "https://api.bybit.com",
+            httpClient = mockHttp
+        )
+
+        // 1. Open LONG: 0 -> 10001 -> retries with positionIdx = 1 -> Success
+        val openLong = client.openIsolatedPosition(
+            symbol = "SOLUSDT",
+            direction = TradeDirection.LONG,
+            leverage = 5,
+            qtyBase = 0.5,
+            entryPrice = 200.0,
+            stopLossPrice = 196.0,
+            takeProfitPrice = 208.0,
+            equityUsdt = 1_000.0,
+            availableBalanceUsdt = 500.0,
+            riskPercent = 1.0
+        )
+        assertTrue(openLong is BybitApiResult.Success)
+        assertEquals("hedge_ok_1", (openLong as BybitApiResult.Success).data)
+
+        // 2. Open SHORT: 0 -> 10001 -> retries with positionIdx = 2 -> Success
+        val openShort = client.openIsolatedPosition(
+            symbol = "SOLUSDT",
+            direction = TradeDirection.SHORT,
+            leverage = 5,
+            qtyBase = 0.5,
+            entryPrice = 200.0,
+            stopLossPrice = 204.0,
+            takeProfitPrice = 192.0,
+            equityUsdt = 1_000.0,
+            availableBalanceUsdt = 500.0,
+            riskPercent = 1.0
+        )
+        assertTrue(openShort is BybitApiResult.Success)
+        assertEquals("hedge_ok_2", (openShort as BybitApiResult.Success).data)
+
+        // 3. Close SHORT: 0 -> 10001 -> retries with positionIdx = 2 -> Success
+        val closeShort = client.closePositionMarket(
+            symbol = "SOLUSDT",
+            currentDirection = "SHORT",
+            qtyBase = 0.5
+        )
+        assertTrue(closeShort is BybitApiResult.Success)
+        assertEquals("hedge_ok_2", (closeShort as BybitApiResult.Success).data)
+
+        // 4. Trading Stop LONG: 0 -> 10001 -> retries with positionIdx = 1 -> Success
+        val stopLong = client.setTradingStop(
+            symbol = "SOLUSDT",
+            stopLossPrice = 200.0,
+            takeProfitPrice = null,
+            direction = "LONG"
+        )
+        assertTrue(stopLong is BybitApiResult.Success)
+
+        assertEquals(
+            listOf(
+                "/v5/order/create" to 0,
+                "/v5/order/create" to 1,
+                "/v5/order/create" to 0,
+                "/v5/order/create" to 2,
+                "/v5/order/create" to 0,
+                "/v5/order/create" to 2,
+                "/v5/position/trading-stop" to 0,
+                "/v5/position/trading-stop" to 1
+            ),
+            observedPositionIdx
+        )
+    }
 }

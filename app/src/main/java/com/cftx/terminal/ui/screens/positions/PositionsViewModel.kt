@@ -515,7 +515,8 @@ class PositionsViewModel(
                 val res = bybitPrivateApiClient.setTradingStop(
                     symbol = pos.symbol,
                     stopLossPrice = pos.entryPrice,
-                    takeProfitPrice = null
+                    takeProfitPrice = null,
+                    direction = pos.direction
                 )
             ) {
                 is BybitApiResult.Success -> {
@@ -658,7 +659,8 @@ class PositionsViewModel(
                 val res = bybitPrivateApiClient.setTradingStop(
                     symbol = pos.symbol,
                     stopLossPrice = newSl,
-                    takeProfitPrice = newTp2
+                    takeProfitPrice = newTp2,
+                    direction = pos.direction
                 )
             ) {
                 is BybitApiResult.Success -> {

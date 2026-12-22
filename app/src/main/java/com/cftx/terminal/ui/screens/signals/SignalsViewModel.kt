@@ -892,7 +892,8 @@ class SignalsViewModel(
                 val res = bybitPrivateApiClient.setTradingStop(
                     symbol = pos.symbol,
                     stopLossPrice = pos.entryPrice,
-                    takeProfitPrice = null
+                    takeProfitPrice = null,
+                    direction = pos.direction
                 )
                 if (res is BybitApiResult.Success) updatedCount++
             }
