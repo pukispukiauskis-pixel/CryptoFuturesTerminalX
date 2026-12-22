@@ -179,4 +179,46 @@ class SignalInboxTest {
         assertEquals(1, decoded.size)
         assertEquals(rec, decoded.first())
     }
+
+    @Test
+    fun openPositionFilter_suppressesPushForSameCoinAndLogsSuppressedIn24hHistory() {
+        val t0 = 1_700_000_000_000L
+        val openSymbols = SignalInboxLogic.extractOpenPositionSymbols(
+            listOf(
+                "ETHUSDT" to 0.5,
+                "BTCUSDT" to 0.0, // closed / zero size must NOT suppress
+                "solusdt" to -12.0 // short position non-zero size must suppress
+            )
+        )
+
+        assertTrue(SignalInboxLogic.shouldSuppressPushForOpenPosition("ETHUSDT", openSymbols))
+        assertTrue(SignalInboxLogic.shouldSuppressPushForOpenPosition("SOLUSDT", openSymbols))
+        assertFalse(SignalInboxLogic.shouldSuppressPushForOpenPosition("BTCUSDT", openSymbols))
+        assertFalse(SignalInboxLogic.shouldSuppressPushForOpenPosition("XRPUSDT", openSymbols))
+
+        val ethSignal = SignalInboxLogic.fromStrategySignal(
+            sampleStrategySignal("ETHUSDT", TradeDirection.SHORT, 3200.0, 3260.0, 3050.0, t0),
+            nowMs = t0
+        )
+        val xrpSignal = SignalInboxLogic.fromStrategySignal(
+            sampleStrategySignal("XRPUSDT", TradeDirection.LONG, 2.35, 2.28, 2.52, t0 + 1_000L),
+            nowMs = t0 + 1_000L
+        )
+
+        var records = emptyList<SignalHistoryRecord>()
+        records = SignalInboxLogic.upsertSuppressedSignal(records, ethSignal, t0)
+        records = SignalInboxLogic.upsertSignal(records, xrpSignal, t0 + 1_000L)
+
+        // Suppressed ETH signal is NOT in active actionable bar, only XRP is active
+        val activeOnly = SignalInboxLogic.activeSignals(records, t0 + 2_000L)
+        assertEquals(1, activeOnly.size)
+        assertEquals("XRPUSDT", activeOnly.first().symbol)
+
+        // Both appear in 24h bell history, with ETH explicitly labeled Suppressed / Open Position
+        assertEquals(2, records.size)
+        val ethHistory = records.first { it.symbol == "ETHUSDT" }
+        assertEquals(SignalRecordStatus.SUPPRESSED_OPEN_POSITION, ethHistory.status)
+        assertEquals("Suppressed / Open Position", ethHistory.status.label)
+        assertFalse(ethHistory.isCurrentlyActive(t0 + 2_000L))
+    }
 }

@@ -404,6 +404,7 @@ private fun SignalHistory24hRow(
         SignalRecordStatus.EXECUTED -> CftxColors.AccentPurpleBright
         SignalRecordStatus.EXPIRED -> CftxColors.TextMuted
         SignalRecordStatus.REJECTED -> CftxColors.ShortRed
+        SignalRecordStatus.SUPPRESSED_OPEN_POSITION -> CftxColors.LiqOrange
     }
 
     Column(

@@ -12,7 +12,8 @@ enum class SignalRecordStatus(val label: String) {
     ACTIVE("Active"),
     EXPIRED("Expired"),
     EXECUTED("Executed"),
-    REJECTED("Rejected");
+    REJECTED("Rejected"),
+    SUPPRESSED_OPEN_POSITION("Suppressed / Open Position");
 
     companion object {
         fun fromStored(raw: String?): SignalRecordStatus {
@@ -54,6 +55,31 @@ object SignalInboxLogic {
 
     const val SIGNAL_TTL_MS: Long = 15L * 60L * 1_000L
     const val RETENTION_24H_MS: Long = 24L * 60L * 60L * 1_000L
+    const val SUPPRESSED_DEDUP_WINDOW_MS: Long = 60L * 60L * 1_000L
+
+    /**
+     * Extracts normalized uppercase symbols for all positions with non-zero size.
+     */
+    fun extractOpenPositionSymbols(positions: List<Pair<String, Double>>): Set<String> {
+        return positions
+            .filter { (_, size) -> kotlin.math.abs(size) > 0.0 }
+            .map { (symbol, _) -> symbol.trim().uppercase() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+    }
+
+    /**
+     * Returns true when [symbol] already has an open position (`size != 0`), so duplicate
+     * push notifications for this coin must be suppressed.
+     */
+    fun shouldSuppressPushForOpenPosition(
+        symbol: String,
+        openPositionSymbols: Set<String>
+    ): Boolean {
+        val norm = symbol.trim().uppercase()
+        if (norm.isEmpty()) return false
+        return openPositionSymbols.any { it.trim().uppercase() == norm }
+    }
 
     fun notificationIdForSymbol(symbol: String): Int {
         val norm = symbol.trim().uppercase()
@@ -127,6 +153,31 @@ object SignalInboxLogic {
             )
         } else {
             refreshed.add(0, incoming)
+        }
+        return pruneAndRefresh(refreshed, nowMs)
+    }
+
+    fun upsertSuppressedSignal(
+        records: List<SignalHistoryRecord>,
+        incoming: SignalHistoryRecord,
+        nowMs: Long
+    ): List<SignalHistoryRecord> {
+        val refreshed = pruneAndRefresh(records, nowMs).toMutableList()
+        val suppressedIncoming = incoming.copy(
+            status = SignalRecordStatus.SUPPRESSED_OPEN_POSITION,
+            expiresAtMs = nowMs
+        )
+        val recentSameIdx = refreshed.indexOfFirst {
+            it.symbol.equals(incoming.symbol, ignoreCase = true) &&
+                it.direction.equals(incoming.direction, ignoreCase = true) &&
+                it.status == SignalRecordStatus.SUPPRESSED_OPEN_POSITION &&
+                (nowMs - it.generatedAtMs) < SUPPRESSED_DEDUP_WINDOW_MS
+        }
+        if (recentSameIdx >= 0) {
+            val prev = refreshed[recentSameIdx]
+            refreshed[recentSameIdx] = suppressedIncoming.copy(id = prev.id)
+        } else {
+            refreshed.add(0, suppressedIncoming)
         }
         return pruneAndRefresh(refreshed, nowMs)
     }
@@ -253,6 +304,33 @@ class SignalInboxStore(context: Context) {
         val rec = SignalInboxLogic.fromStrategySignal(signal, nowMs = nowMs)
         val updated = SignalInboxLogic.upsertSignal(readAndPrune(nowMs), rec, nowMs)
         save(updated)
+    }
+
+    @Synchronized
+    fun upsertSuppressedSignal(signal: StrategySignal, nowMs: Long = System.currentTimeMillis()) {
+        val rec = SignalInboxLogic.fromStrategySignal(signal, nowMs = nowMs)
+        val updated = SignalInboxLogic.upsertSuppressedSignal(readAndPrune(nowMs), rec, nowMs)
+        save(updated)
+    }
+
+    /**
+     * Records [signal] in the 24h inbox and returns `true` if an Android push notification
+     * should be sent, or `false` if suppressed because [openPositionSymbols] already holds
+     * an open position on `signal.symbol`.
+     */
+    @Synchronized
+    fun recordSignalAndCheckPushAllowed(
+        signal: StrategySignal,
+        openPositionSymbols: Set<String>,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        return if (SignalInboxLogic.shouldSuppressPushForOpenPosition(signal.symbol, openPositionSymbols)) {
+            upsertSuppressedSignal(signal, nowMs)
+            false
+        } else {
+            upsertSignal(signal, nowMs)
+            true
+        }
     }
 
     @Synchronized

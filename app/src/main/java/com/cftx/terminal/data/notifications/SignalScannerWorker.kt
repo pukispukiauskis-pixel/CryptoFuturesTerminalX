@@ -3,11 +3,17 @@ package com.cftx.terminal.data.notifications
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.cftx.terminal.data.api.BybitApiResult
 import com.cftx.terminal.data.api.BybitMarketClient
+import com.cftx.terminal.data.api.BybitPrivateApiClient
 import com.cftx.terminal.data.api.Candle
 import com.cftx.terminal.data.api.KlineInterval
+import com.cftx.terminal.data.api.SecureVaultCredentialsProvider
+import com.cftx.terminal.data.local.CftxDatabase
 import com.cftx.terminal.data.local.RiskSettingsStore
+import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.local.SignalAlertStore
+import com.cftx.terminal.data.local.SignalInboxLogic
 import com.cftx.terminal.data.local.SignalInboxStore
 import com.cftx.terminal.data.local.StrategyFilterMode
 import com.cftx.terminal.data.local.WatchlistStore
@@ -54,6 +60,7 @@ class SignalScannerWorker(
 
         val nowMs = System.currentTimeMillis()
         signalInboxStore.refresh(nowMs)
+        val openPositionSymbols = fetchOpenPositionSymbols(riskSettings)
         val gate = Semaphore(permits = 3)
         val evalLeverage = riskSettings.defaultLeverage.coerceIn(1, riskSettings.maxLeverage)
 
@@ -88,8 +95,12 @@ class SignalScannerWorker(
                             )
 
                             val signal = scan.signal ?: return@withPermit
-                            signalInboxStore.upsertSignal(signal, nowMs)
-                            if (alertStore.shouldNotify(signal.symbol, signal.direction.name, nowMs)) {
+                            val pushAllowed = signalInboxStore.recordSignalAndCheckPushAllowed(
+                                signal = signal,
+                                openPositionSymbols = openPositionSymbols,
+                                nowMs = nowMs
+                            )
+                            if (pushAllowed && alertStore.shouldNotify(signal.symbol, signal.direction.name, nowMs)) {
                                 if (notificationManager.showSignalNotification(signal)) {
                                     alertStore.recordNotified(signal.symbol, signal.direction.name, nowMs)
                                 }
@@ -102,6 +113,37 @@ class SignalScannerWorker(
         }.getOrElse {
             Result.retry()
         }
+    }
+
+    private suspend fun fetchOpenPositionSymbols(
+        riskSettings: com.cftx.terminal.data.local.RiskSettings
+    ): Set<String> {
+        val secureVault = SecureVault(applicationContext)
+        val privateApiClient = BybitPrivateApiClient(
+            credentialsProvider = SecureVaultCredentialsProvider(secureVault),
+            riskSettingsProvider = { riskSettings }
+        )
+        if (privateApiClient.hasCredentials()) {
+            when (val openRes = privateApiClient.getOpenPositions()) {
+                is BybitApiResult.Success -> {
+                    return SignalInboxLogic.extractOpenPositionSymbols(
+                        openRes.data.map { it.symbol to it.sizeBase }
+                    )
+                }
+                else -> {
+                    // Fall through to local DB snapshot when API is temporarily unreachable
+                }
+            }
+        }
+        return runCatching {
+            val localPositions = CftxDatabase.getInstance(applicationContext)
+                .tradeJournalDao()
+                .getAllPositionsOnce()
+                .filter { it.isOpen }
+            SignalInboxLogic.extractOpenPositionSymbols(
+                localPositions.map { it.symbol to it.sizeBase }
+            )
+        }.getOrDefault(emptySet())
     }
 
     private fun dropFormingCandle(

@@ -759,7 +759,14 @@ class SignalsViewModel(
 
         val scanDoneMs = System.currentTimeMillis()
         if (foundSignals.isNotEmpty()) {
-            signalInboxStore.upsertSignals(foundSignals, scanDoneMs)
+            val openPositionSymbols = resolveOpenPositionSymbols()
+            foundSignals.forEach { sig ->
+                signalInboxStore.recordSignalAndCheckPushAllowed(
+                    signal = sig,
+                    openPositionSymbols = openPositionSymbols,
+                    nowMs = scanDoneMs
+                )
+            }
         }
         val latestRecords = signalInboxStore.refresh(scanDoneMs)
         val activeList = SignalInboxLogic.activeSignals(latestRecords, scanDoneMs)
@@ -797,6 +804,25 @@ class SignalsViewModel(
                 calculation = calc
             )
         }
+    }
+
+    private suspend fun resolveOpenPositionSymbols(): Set<String> {
+        if (bybitPrivateApiClient.hasCredentials()) {
+            when (val openRes = bybitPrivateApiClient.getOpenPositions()) {
+                is BybitApiResult.Success -> {
+                    return SignalInboxLogic.extractOpenPositionSymbols(
+                        openRes.data.map { it.symbol to it.sizeBase }
+                    )
+                }
+                else -> Unit
+            }
+        }
+        return runCatching {
+            val localOpen = tradeJournalDao.getAllPositionsOnce().filter { it.isOpen }
+            SignalInboxLogic.extractOpenPositionSymbols(
+                localOpen.map { it.symbol to it.sizeBase }
+            )
+        }.getOrDefault(emptySet())
     }
 
     private fun dropFormingCandle(
