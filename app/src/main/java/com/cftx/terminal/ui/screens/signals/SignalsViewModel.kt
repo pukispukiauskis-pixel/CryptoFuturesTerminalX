@@ -12,7 +12,10 @@ import com.cftx.terminal.data.api.KlineInterval
 import com.cftx.terminal.data.api.LinearInstrument
 import com.cftx.terminal.data.api.LiveTicker
 import com.cftx.terminal.data.api.WsConnectionStatus
+import com.cftx.terminal.data.local.DemoBalanceCalculator
+import com.cftx.terminal.data.local.DemoBalanceConfig
 import com.cftx.terminal.data.local.PositionEntity
+import com.cftx.terminal.data.local.RawWalletSnapshot
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SignalHistoryRecord
 import com.cftx.terminal.data.local.SignalInboxLogic
@@ -75,6 +78,8 @@ data class SniperSignal(
 
 data class SignalsUiState(
     val tradingMode: TradingMode = TradingMode.LIVE,
+    val isDemoCapActive: Boolean = false,
+    val demoStartingBalanceUsdt: Double = DemoBalanceConfig.DEFAULT_DEMO_STARTING_BALANCE_USDT,
     val balance: AccountBalanceSummary = AccountBalanceSummary(),
     val wsStatus: WsConnectionStatus = WsConnectionStatus.CONNECTING,
     val latencyMs: Long? = null,
@@ -122,10 +127,15 @@ class SignalsViewModel(
 
     private val rejectedSignalKeys = mutableSetOf<String>()
     private var lastHandledSelectionNonce: Int = 0
+    private var rawWalletSnapshot = RawWalletSnapshot()
+    private var cachedDemoClosedPositions: List<PositionEntity> = emptyList()
+    private var cachedDemoOpenPositions: List<PositionEntity> = emptyList()
 
     private val _uiState = MutableStateFlow(
         SignalsUiState(
             tradingMode = tradingModeStore.currentMode(),
+            isDemoCapActive = tradingModeStore.currentMode().isDemo && tradingModeStore.currentDemoBalanceConfig().isEffective,
+            demoStartingBalanceUsdt = tradingModeStore.currentDemoBalanceConfig().startingBalanceUsdt,
             watchlistSymbols = watchlistStore.currentSymbols(),
             strategyMode = riskSettingsStore.settings.value.strategyMode,
             riskPercent = riskSettingsStore.settings.value.defaultRiskPercent,
@@ -139,44 +149,86 @@ class SignalsViewModel(
         bybitPublicWebSocket.updateSymbols(watchlistStore.currentSymbols())
         bybitPublicWebSocket.connect()
         observeTradingMode()
+        observeDemoBalanceInputs()
         observeSignalInbox()
         observeWatchlist()
         observeLiveMarketStream()
         observeRiskDefaults()
+        applyEffectiveBalance()
         refreshWalletBalance()
         startExpiryTicker()
         startPeriodicScanner()
+    }
+
+    private fun observeDemoBalanceInputs() {
+        viewModelScope.launch {
+            tradingModeStore.demoBalanceConfig.collect {
+                applyEffectiveBalance()
+            }
+        }
+        viewModelScope.launch {
+            tradeJournalDao.observeClosedPositionsByMode(TradingMode.DEMO.storageValue).collect { closed ->
+                cachedDemoClosedPositions = closed
+                applyEffectiveBalance()
+            }
+        }
+        viewModelScope.launch {
+            tradeJournalDao.observeOpenPositionsByMode(TradingMode.DEMO.storageValue).collect { open ->
+                cachedDemoOpenPositions = open
+                applyEffectiveBalance()
+            }
+        }
+    }
+
+    private fun applyEffectiveBalance() {
+        val mode = tradingModeStore.currentMode()
+        val config = tradingModeStore.currentDemoBalanceConfig()
+        val effective = DemoBalanceCalculator.resolveEffectiveBalance(
+            tradingMode = mode,
+            config = config,
+            rawWallet = rawWalletSnapshot,
+            demoClosedPositions = cachedDemoClosedPositions,
+            demoOpenPositions = cachedDemoOpenPositions
+        )
+        val summary = AccountBalanceSummary(
+            totalEquityUsdt = effective.totalEquityUsdt,
+            availableUsdt = effective.availableUsdt,
+            marginUsdt = effective.marginUsdt,
+            todayPnlUsdt = effective.pnlUsdt,
+            todayPnlPercent = effective.pnlPercent
+        )
+        _uiState.update { state ->
+            val calc = state.activeSignal?.let {
+                compute(
+                    balance = summary,
+                    signal = it,
+                    leverage = state.leverage,
+                    riskPercent = state.riskPercent,
+                    sizingMode = state.sizingMode,
+                    fixedMarginUsdt = state.fixedMarginUsdt
+                )
+            }
+            state.copy(
+                tradingMode = mode,
+                isDemoCapActive = effective.isDemoCapActive,
+                demoStartingBalanceUsdt = effective.demoStartingBalanceUsdt,
+                balance = summary,
+                calculation = calc
+            )
+        }
     }
 
     private fun observeTradingMode() {
         viewModelScope.launch {
             tradingModeStore.mode.collect { mode ->
                 val changed = mode != _uiState.value.tradingMode
-                _uiState.update { state ->
-                    if (changed) {
-                        val emptyBalance = AccountBalanceSummary()
-                        val calc = state.activeSignal?.let {
-                            compute(
-                                balance = emptyBalance,
-                                signal = it,
-                                leverage = state.leverage,
-                                riskPercent = state.riskPercent,
-                                sizingMode = state.sizingMode,
-                                fixedMarginUsdt = state.fixedMarginUsdt
-                            )
-                        }
-                        state.copy(
-                            tradingMode = mode,
-                            balance = emptyBalance,
-                            calculation = calc,
-                            actionBanner = null
-                        )
-                    } else {
-                        state.copy(tradingMode = mode)
-                    }
-                }
                 if (changed) {
+                    rawWalletSnapshot = RawWalletSnapshot()
+                    _uiState.update { it.copy(tradingMode = mode, actionBanner = null) }
+                    applyEffectiveBalance()
                     refreshWalletBalance()
+                } else {
+                    _uiState.update { it.copy(tradingMode = mode) }
                 }
             }
         }
@@ -625,26 +677,14 @@ class SignalsViewModel(
                     } else {
                         0.0
                     }
-                    val updatedBalance = AccountBalanceSummary(
+                    rawWalletSnapshot = RawWalletSnapshot(
                         totalEquityUsdt = w.totalEquityUsdt,
                         availableUsdt = w.availableUsdt,
                         marginUsdt = w.marginUsdt,
-                        todayPnlUsdt = w.unrealizedPnlUsdt,
+                        unrealizedPnlUsdt = w.unrealizedPnlUsdt,
                         todayPnlPercent = pct
                     )
-                    _uiState.update { state ->
-                        val calc = state.activeSignal?.let {
-                            compute(
-                                balance = updatedBalance,
-                                signal = it,
-                                leverage = state.leverage,
-                                riskPercent = state.riskPercent,
-                                sizingMode = state.sizingMode,
-                                fixedMarginUsdt = state.fixedMarginUsdt
-                            )
-                        }
-                        state.copy(balance = updatedBalance, calculation = calc)
-                    }
+                    applyEffectiveBalance()
                 }
                 is BybitApiResult.MissingApiKeys -> {
                     _uiState.update {

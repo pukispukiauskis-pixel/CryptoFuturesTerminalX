@@ -116,7 +116,9 @@ fun SignalsScreen(
         // 1. Top Total Equity Balance Card (no Reset button)
         BalanceOverviewCard(
             balance = uiState.balance,
-            tradingMode = uiState.tradingMode
+            tradingMode = uiState.tradingMode,
+            isDemoCapActive = uiState.isDemoCapActive,
+            demoStartingBalanceUsdt = uiState.demoStartingBalanceUsdt
         )
 
         // 2. Section Heading + "+ Coins" Watchlist Trigger + Live Scan Refresh Trigger
@@ -764,7 +766,9 @@ private fun LiveMarketPairRow(
 @Composable
 private fun BalanceOverviewCard(
     balance: AccountBalanceSummary,
-    tradingMode: TradingMode
+    tradingMode: TradingMode,
+    isDemoCapActive: Boolean,
+    demoStartingBalanceUsdt: Double
 ) {
     val isDemo = tradingMode.isDemo
     Column(
@@ -790,7 +794,7 @@ private fun BalanceOverviewCard(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = if (isDemo) "DEMO EQUITY (USDT)" else "TOTAL EQUITY (USDT)",
+                text = if (isDemo && isDemoCapActive) "DEMO VIRTUAL EQUITY (USDT)" else if (isDemo) "DEMO EQUITY (USDT)" else "TOTAL EQUITY (USDT)",
                 color = if (isDemo) CftxColors.LiqOrange else CftxColors.TextSecondary,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -805,11 +809,11 @@ private fun BalanceOverviewCard(
                         .padding(horizontal = 7.dp, vertical = 2.dp)
                 ) {
                     Text(
-                        text = "BYBIT DEMO",
+                        text = if (isDemoCapActive) "Demo Cap: $${formatPrice(demoStartingBalanceUsdt)}" else "BYBIT DEMO",
                         color = CftxColors.LiqOrange,
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.6.sp
+                        letterSpacing = 0.5.sp
                     )
                 }
             }

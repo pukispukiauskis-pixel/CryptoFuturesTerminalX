@@ -12,7 +12,10 @@ import com.cftx.terminal.data.api.Candle
 import com.cftx.terminal.data.api.KlineInterval
 import com.cftx.terminal.data.api.PositionSyncEngine
 import com.cftx.terminal.data.api.RoomLocalPositionStore
+import com.cftx.terminal.data.local.DemoBalanceCalculator
+import com.cftx.terminal.data.local.DemoBalanceConfig
 import com.cftx.terminal.data.local.PositionEntity
+import com.cftx.terminal.data.local.RawWalletSnapshot
 import com.cftx.terminal.data.local.TradeJournalDao
 import com.cftx.terminal.data.local.TradeJournalEntity
 import com.cftx.terminal.data.local.TradingMode
@@ -36,6 +39,8 @@ import kotlin.math.min
 
 data class PositionsUiState(
     val tradingMode: TradingMode = TradingMode.LIVE,
+    val isDemoCapActive: Boolean = false,
+    val demoStartingBalanceUsdt: Double = DemoBalanceConfig.DEFAULT_DEMO_STARTING_BALANCE_USDT,
     val totalEquityUsdt: Double = 0.0,
     val walletAvailableUsdt: Double? = null,
     val walletMarginUsdt: Double? = null,
@@ -210,6 +215,8 @@ class PositionsViewModel(
     private val _uiState = MutableStateFlow(
         PositionsUiState(
             tradingMode = tradingModeStore.currentMode(),
+            isDemoCapActive = tradingModeStore.currentMode().isDemo && tradingModeStore.currentDemoBalanceConfig().isEffective,
+            demoStartingBalanceUsdt = tradingModeStore.currentDemoBalanceConfig().startingBalanceUsdt,
             fundingCountdown = PositionsCalculations.formatFundingCountdown(
                 PositionsCalculations.millisecondsUntilNextBybitFunding(System.currentTimeMillis())
             )
@@ -220,6 +227,9 @@ class PositionsViewModel(
     private var currentLoadedSymbol: String? = null
     private var currentJournalKey: String = DEFAULT_JOURNAL_KEY
     private var isScreenActive: Boolean = true
+    private var rawWalletSnapshot = RawWalletSnapshot()
+    private var cachedDemoClosedPositions: List<PositionEntity> = emptyList()
+    private var cachedDemoOpenPositions: List<PositionEntity> = emptyList()
     private val syncMutex = Mutex()
     private val positionSyncEngine = PositionSyncEngine(
         remoteSource = BybitApiPositionRemoteSource(bybitPrivateApiClient),
@@ -229,35 +239,71 @@ class PositionsViewModel(
     init {
         bybitPublicWebSocket.connect()
         observeTradingModeChanges()
+        observeDemoBalanceInputs()
         observeOpenPositions()
         observeLiveMarketStream()
         startFundingCountdownTicker()
         loadCandlesForSymbol("BTCUSDT")
         loadJournalForKey(DEFAULT_JOURNAL_KEY)
+        applyEffectiveBalance()
         syncAccountAndPositionsFromBybit(showFeedbackIfSynced = false)
         startPeriodicPositionSync()
+    }
+
+    private fun observeDemoBalanceInputs() {
+        viewModelScope.launch {
+            tradingModeStore.demoBalanceConfig.collect {
+                applyEffectiveBalance()
+            }
+        }
+        viewModelScope.launch {
+            tradeJournalDao.observeClosedPositionsByMode(TradingMode.DEMO.storageValue).collect { closed ->
+                cachedDemoClosedPositions = closed
+                applyEffectiveBalance()
+            }
+        }
+        viewModelScope.launch {
+            tradeJournalDao.observeOpenPositionsByMode(TradingMode.DEMO.storageValue).collect { open ->
+                cachedDemoOpenPositions = open
+                applyEffectiveBalance()
+            }
+        }
+    }
+
+    private fun applyEffectiveBalance() {
+        val mode = tradingModeStore.currentMode()
+        val config = tradingModeStore.currentDemoBalanceConfig()
+        val effective = DemoBalanceCalculator.resolveEffectiveBalance(
+            tradingMode = mode,
+            config = config,
+            rawWallet = rawWalletSnapshot,
+            demoClosedPositions = cachedDemoClosedPositions,
+            demoOpenPositions = cachedDemoOpenPositions
+        )
+        _uiState.update { state ->
+            state.copy(
+                tradingMode = mode,
+                isDemoCapActive = effective.isDemoCapActive,
+                demoStartingBalanceUsdt = effective.demoStartingBalanceUsdt,
+                totalEquityUsdt = effective.totalEquityUsdt,
+                walletAvailableUsdt = effective.availableUsdt,
+                walletMarginUsdt = effective.marginUsdt,
+                todayPnlPercent = effective.pnlPercent
+            )
+        }
     }
 
     private fun observeTradingModeChanges() {
         viewModelScope.launch {
             tradingModeStore.mode.collect { mode ->
                 val changed = mode != _uiState.value.tradingMode
-                _uiState.update { state ->
-                    if (changed) {
-                        state.copy(
-                            tradingMode = mode,
-                            totalEquityUsdt = 0.0,
-                            walletAvailableUsdt = null,
-                            walletMarginUsdt = null,
-                            todayPnlPercent = 0.0,
-                            statusBanner = null
-                        )
-                    } else {
-                        state.copy(tradingMode = mode)
-                    }
-                }
                 if (changed) {
+                    rawWalletSnapshot = RawWalletSnapshot()
+                    _uiState.update { it.copy(tradingMode = mode, statusBanner = null) }
+                    applyEffectiveBalance()
                     syncAccountAndPositionsFromBybit(showFeedbackIfSynced = false)
+                } else {
+                    _uiState.update { it.copy(tradingMode = mode) }
                 }
             }
         }
@@ -312,14 +358,14 @@ class PositionsViewModel(
                             } else {
                                 0.0
                             }
-                            _uiState.update {
-                                it.copy(
-                                    totalEquityUsdt = w.totalEquityUsdt,
-                                    walletAvailableUsdt = w.availableUsdt,
-                                    walletMarginUsdt = w.marginUsdt,
-                                    todayPnlPercent = pct
-                                )
-                            }
+                            rawWalletSnapshot = RawWalletSnapshot(
+                                totalEquityUsdt = w.totalEquityUsdt,
+                                availableUsdt = w.availableUsdt,
+                                marginUsdt = w.marginUsdt,
+                                unrealizedPnlUsdt = w.unrealizedPnlUsdt,
+                                todayPnlPercent = pct
+                            )
+                            applyEffectiveBalance()
                         }
                         is BybitApiResult.ApiError -> {
                             if (showFeedbackIfSynced) {

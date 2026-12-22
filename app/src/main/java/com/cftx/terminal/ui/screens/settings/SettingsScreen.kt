@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Logout
@@ -49,6 +50,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
@@ -68,6 +71,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -88,6 +92,7 @@ import kotlin.math.roundToInt
 
 private val RISK_DEFAULTS = listOf(0.5, 1.0, 1.5, 2.0)
 private val LEVERAGE_PRESETS = listOf(1, 2, 3, 5, 10, 20, 50)
+private val DEMO_BALANCE_PRESETS = listOf(50.0, 100.0, 250.0, 500.0, 1000.0)
 
 @Composable
 fun SettingsScreen(
@@ -345,6 +350,24 @@ fun SettingsScreen(
                 onConnectOrUpdate = { viewModel.openApiKeysDialog(TradingMode.DEMO) },
                 onDelete = { viewModel.requestDeleteApiKeys(TradingMode.DEMO) }
             )
+
+            // 1C. Demo Virtual Balance Cap Card (shown ONLY when DEMO mode is active)
+            if (isDemoActive) {
+                Spacer(modifier = Modifier.height(10.dp))
+                DemoVirtualBalanceCard(
+                    enabled = uiState.demoBalanceConfig.enabled,
+                    startingBalanceInput = uiState.demoStartingBalanceInput,
+                    startingBalanceUsdt = uiState.demoBalanceConfig.startingBalanceUsdt,
+                    realizedDemoPnlUsdt = uiState.realizedDemoPnlUsdt,
+                    virtualDemoBalanceUsdt = uiState.virtualDemoBalanceUsdt,
+                    feedback = uiState.demoBalanceFeedback,
+                    onToggleEnabled = viewModel::setDemoCapEnabled,
+                    onInputChange = viewModel::onDemoStartingBalanceInputChanged,
+                    onApplyInput = viewModel::applyDemoStartingBalanceInput,
+                    onSelectPreset = viewModel::selectDemoStartingBalancePreset,
+                    onResetDemoBalance = viewModel::resetDemoBalance
+                )
+            }
 
             Spacer(modifier = Modifier.height(12.dp))
             HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
@@ -1325,6 +1348,181 @@ private fun ApiKeysEnvironmentCard(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DemoVirtualBalanceCard(
+    enabled: Boolean,
+    startingBalanceInput: String,
+    startingBalanceUsdt: Double,
+    realizedDemoPnlUsdt: Double,
+    virtualDemoBalanceUsdt: Double,
+    feedback: String?,
+    onToggleEnabled: (Boolean) -> Unit,
+    onInputChange: (String) -> Unit,
+    onApplyInput: () -> Unit,
+    onSelectPreset: (Double) -> Unit,
+    onResetDemoBalance: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(CftxColors.LiqOrange.copy(alpha = 0.08f))
+            .border(1.dp, CftxColors.LiqOrange.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+            .padding(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "DEMO VIRTUAL BALANCE CAP",
+                    color = CftxColors.LiqOrange,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.6.sp
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = if (enabled) {
+                        val pnlSign = if (realizedDemoPnlUsdt >= 0.0) "+" else ""
+                        "Demo Cap: $${"%.2f".format(Locale.US, virtualDemoBalanceUsdt)} (P&L: $pnlSign${"%.2f".format(Locale.US, realizedDemoPnlUsdt)} USDT)"
+                    } else {
+                        "Išjungta — naudojamas tikras Bybit Demo balansas"
+                    },
+                    color = CftxColors.TextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+
+            Switch(
+                checked = enabled,
+                onCheckedChange = onToggleEnabled,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = CftxColors.TextPrimary,
+                    checkedTrackColor = CftxColors.LiqOrange,
+                    uncheckedThumbColor = CftxColors.TextSecondary,
+                    uncheckedTrackColor = CftxColors.Card
+                )
+            )
+        }
+
+        if (enabled) {
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                DEMO_BALANCE_PRESETS.forEach { preset ->
+                    val isSelected = kotlin.math.abs(startingBalanceUsdt - preset) < 0.01
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(if (isSelected) CftxColors.LiqOrange.copy(alpha = 0.25f) else CftxColors.Card)
+                            .border(
+                                width = 1.dp,
+                                color = if (isSelected) CftxColors.LiqOrange else CftxColors.Border,
+                                shape = RoundedCornerShape(7.dp)
+                            )
+                            .clickable { onSelectPreset(preset) }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "$${preset.toInt()}",
+                            color = if (isSelected) CftxColors.LiqOrange else CftxColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = startingBalanceInput,
+                    onValueChange = onInputChange,
+                    label = { Text("Demo Starting Balance (USDT)", fontSize = 10.5.sp) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = CftxColors.LiqOrange,
+                        unfocusedBorderColor = CftxColors.Border,
+                        focusedContainerColor = CftxColors.Card,
+                        unfocusedContainerColor = CftxColors.Card,
+                        focusedTextColor = CftxColors.TextPrimary,
+                        unfocusedTextColor = CftxColors.TextPrimary,
+                        focusedLabelColor = CftxColors.LiqOrange,
+                        unfocusedLabelColor = CftxColors.TextSecondary,
+                        cursorColor = CftxColors.LiqOrange
+                    )
+                )
+
+                Button(
+                    onClick = onApplyInput,
+                    modifier = Modifier.height(50.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = CftxColors.LiqOrange)
+                ) {
+                    Text(
+                        text = "SAVE",
+                        color = CftxColors.Background,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            OutlinedButton(
+                onClick = onResetDemoBalance,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(38.dp),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, CftxColors.LiqOrange.copy(alpha = 0.7f))
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Refresh,
+                    contentDescription = null,
+                    tint = CftxColors.LiqOrange,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "RESET DEMO BALANCE",
+                    color = CftxColors.LiqOrange,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.5.sp
+                )
+            }
+        }
+
+        if (feedback != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = feedback,
+                color = CftxColors.LiqOrange,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+            )
         }
     }
 }

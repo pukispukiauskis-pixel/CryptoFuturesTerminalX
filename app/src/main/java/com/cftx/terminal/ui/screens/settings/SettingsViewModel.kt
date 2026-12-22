@@ -6,6 +6,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.cftx.terminal.data.api.BybitApiClient
 import com.cftx.terminal.data.local.BackupCodec
+import com.cftx.terminal.data.local.DemoBalanceCalculator
+import com.cftx.terminal.data.local.DemoBalanceConfig
+import com.cftx.terminal.data.local.PositionEntity
 import com.cftx.terminal.data.local.RiskSettings
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SecureVault
@@ -29,6 +32,11 @@ import kotlinx.coroutines.launch
 
 data class SettingsUiState(
     val tradingMode: TradingMode = TradingMode.LIVE,
+    val demoBalanceConfig: DemoBalanceConfig = DemoBalanceConfig(),
+    val demoStartingBalanceInput: String = "100",
+    val realizedDemoPnlUsdt: Double = 0.0,
+    val virtualDemoBalanceUsdt: Double = DemoBalanceConfig.DEFAULT_DEMO_STARTING_BALANCE_USDT,
+    val demoBalanceFeedback: String? = null,
     val apiKeyStatus: ApiKeyStatus = ApiKeyStatus.NOT_CONFIGURED,
     val maskedApiKey: String? = null,
     val demoApiKeyStatus: ApiKeyStatus = ApiKeyStatus.NOT_CONFIGURED,
@@ -60,9 +68,14 @@ class SettingsViewModel(
     private val apkInstaller: ApkInstaller
 ) : ViewModel() {
 
+    private var cachedDemoClosedPositions: List<PositionEntity> = emptyList()
+
     private val _uiState = MutableStateFlow(
         SettingsUiState(
             tradingMode = tradingModeStore.currentMode(),
+            demoBalanceConfig = tradingModeStore.currentDemoBalanceConfig(),
+            demoStartingBalanceInput = formatEditableAmount(tradingModeStore.currentDemoBalanceConfig().startingBalanceUsdt),
+            virtualDemoBalanceUsdt = tradingModeStore.currentDemoBalanceConfig().startingBalanceUsdt,
             apiKeyStatus = if (secureVault.hasBybitCredentials()) {
                 ApiKeyStatus.VERIFIED_ENCRYPTED
             } else {
@@ -86,8 +99,108 @@ class SettingsViewModel(
 
     init {
         observeTradingMode()
+        observeDemoBalanceState()
         observeRiskSettings()
         pingMainnet()
+    }
+
+    private fun observeDemoBalanceState() {
+        viewModelScope.launch {
+            tradingModeStore.demoBalanceConfig.collect { cfg ->
+                updateDemoBalanceMetrics(cfg, cachedDemoClosedPositions)
+            }
+        }
+        viewModelScope.launch {
+            tradeJournalDao.observeClosedPositionsByMode(TradingMode.DEMO.storageValue).collect { closed ->
+                cachedDemoClosedPositions = closed
+                updateDemoBalanceMetrics(tradingModeStore.currentDemoBalanceConfig(), closed)
+            }
+        }
+    }
+
+    private fun updateDemoBalanceMetrics(
+        cfg: DemoBalanceConfig,
+        closedDemo: List<PositionEntity>
+    ) {
+        val realized = DemoBalanceCalculator.calculateRealizedDemoPnl(closedDemo, cfg.resetAtMs)
+        val virtual = (cfg.startingBalanceUsdt + realized).coerceAtLeast(0.0)
+        _uiState.update { state ->
+            state.copy(
+                demoBalanceConfig = cfg,
+                realizedDemoPnlUsdt = realized,
+                virtualDemoBalanceUsdt = virtual
+            )
+        }
+    }
+
+    fun setDemoCapEnabled(enabled: Boolean) {
+        tradingModeStore.setDemoCapEnabled(enabled)
+        _uiState.update {
+            it.copy(
+                demoBalanceFeedback = if (enabled) {
+                    "Demo Virtual Balance Cap įjungtas ($${formatEditableAmount(tradingModeStore.currentDemoBalanceConfig().startingBalanceUsdt)} USDT)."
+                } else {
+                    "Naudojamas tikras Bybit Demo serverio balansas."
+                }
+            )
+        }
+    }
+
+    fun onDemoStartingBalanceInputChanged(raw: String) {
+        val cleaned = raw.replace(',', '.')
+        val sb = StringBuilder()
+        var hasDot = false
+        for (ch in cleaned) {
+            if (ch.isDigit()) {
+                sb.append(ch)
+            } else if (ch == '.' && !hasDot) {
+                hasDot = true
+                sb.append(ch)
+            }
+        }
+        val sanitized = sb.toString().take(10)
+        _uiState.update { it.copy(demoStartingBalanceInput = sanitized, demoBalanceFeedback = null) }
+    }
+
+    fun applyDemoStartingBalanceInput() {
+        val parsed = _uiState.value.demoStartingBalanceInput.toDoubleOrNull()
+        if (parsed == null || parsed < 1.0) {
+            _uiState.update {
+                it.copy(demoBalanceFeedback = "Įveskite teigiamą sumą (min. 1 USDT).")
+            }
+            return
+        }
+        tradingModeStore.setDemoStartingBalance(parsed)
+        _uiState.update {
+            it.copy(
+                demoStartingBalanceInput = formatEditableAmount(parsed),
+                demoBalanceFeedback = "Demo pradinis balansas nustatytas: $${formatEditableAmount(parsed)} USDT."
+            )
+        }
+    }
+
+    fun selectDemoStartingBalancePreset(amountUsdt: Double) {
+        tradingModeStore.setDemoStartingBalance(amountUsdt)
+        _uiState.update {
+            it.copy(
+                demoStartingBalanceInput = formatEditableAmount(amountUsdt),
+                demoBalanceFeedback = "Demo pradinis balansas nustatytas: $${formatEditableAmount(amountUsdt)} USDT."
+            )
+        }
+    }
+
+    fun resetDemoBalance() {
+        val start = tradingModeStore.currentDemoBalanceConfig().startingBalanceUsdt
+        tradingModeStore.resetDemoBalance()
+        _uiState.update {
+            it.copy(
+                demoBalanceFeedback = "Demo balansas atstatytas į $${formatEditableAmount(start)} USDT (P&L pradėtas nuo 0)."
+            )
+        }
+    }
+
+    private fun formatEditableAmount(value: Double): String {
+        return if (value % 1.0 == 0.0) value.toLong().toString() else "%.2f".format(java.util.Locale.US, value)
     }
 
     private fun observeTradingMode() {

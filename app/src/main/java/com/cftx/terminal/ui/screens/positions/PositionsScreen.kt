@@ -229,13 +229,34 @@ private fun DeskAccountAndFundingCard(
         ) {
             // Left: TOTAL EQUITY + Today % (NO Reset button)
             Column(modifier = Modifier.weight(1.35f)) {
-                Text(
-                    text = "TOTAL EQUITY",
-                    color = CftxColors.TextSecondary,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.7.sp
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = if (uiState.tradingMode.isDemo && uiState.isDemoCapActive) "DEMO CAP" else "TOTAL EQUITY",
+                        color = if (uiState.tradingMode.isDemo) CftxColors.LiqOrange else CftxColors.TextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.7.sp
+                    )
+                    if (uiState.tradingMode.isDemo && uiState.isDemoCapActive) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(CftxColors.LiqOrange.copy(alpha = 0.18f))
+                                .border(1.dp, CftxColors.LiqOrange.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        ) {
+                            Text(
+                                text = "Cap $${formatPrice(uiState.demoStartingBalanceUsdt)}",
+                                color = CftxColors.LiqOrange,
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+                }
                 Spacer(modifier = Modifier.height(2.dp))
                 Row(verticalAlignment = Alignment.Bottom) {
                     Text(
