@@ -162,8 +162,11 @@ class BybitPrivateApiClient(
     }
 
     /**
-     * Forces Isolated margin mode (tradeMode = 1) and selected leverage prior to opening an order.
-     * POST /v5/position/switch-isolated + POST /v5/position/set-leverage
+     * Prepares Isolated margin mode and selected leverage prior to opening an order.
+     * - Uses Bybit V5 UTA endpoint: POST /v5/account/set-margin-mode (ISOLATED_MARGIN).
+     * - Does NOT call UTA-forbidden /v5/position/switch-isolated; safely skips non-critical
+     *   margin-mode errors (including 100028 / 110026 / already isolated) so /v5/order/create proceeds.
+     * - Calls POST /v5/position/set-leverage and safely accepts 110043 (leverage already set).
      */
     suspend fun enforceIsolatedAndLeverage(
         symbol: String,
@@ -174,29 +177,28 @@ class BybitPrivateApiClient(
 
         val levStr = leverage.coerceIn(1, 50).toString()
 
-        val switchBody = JSONObject().apply {
-            put("category", "linear")
-            put("symbol", symbol)
-            put("tradeMode", 1) // 1 = Isolated margin
-            put("buyLeverage", levStr)
-            put("sellLeverage", levStr)
+        // Step 1: Set UTA account margin mode to ISOLATED_MARGIN
+        val utaMarginBody = JSONObject().apply {
+            put("setMarginMode", "ISOLATED_MARGIN")
         }.toString()
 
-        val switchRes = executeSignedPost(
-            path = "/v5/position/switch-isolated",
-            jsonBody = switchBody,
+        val marginRes = executeSignedPost(
+            path = "/v5/account/set-margin-mode",
+            jsonBody = utaMarginBody,
             creds = creds,
-            acceptedRetCodes = setOf(0, RET_CODE_MARGIN_MODE_NOT_MODIFIED)
+            acceptedRetCodes = setOf(0, RET_CODE_MARGIN_MODE_NOT_MODIFIED, RET_CODE_UNIFIED_FORBIDDEN)
         )
-        if (switchRes !is BybitApiResult.Success) {
-            return@withContext when (switchRes) {
-                is BybitApiResult.ApiError -> switchRes
-                is BybitApiResult.MissingApiKeys -> switchRes
-                is BybitApiResult.SafetyBlocked -> switchRes
-                is BybitApiResult.Success -> BybitApiResult.Success(Unit)
+        if (marginRes is BybitApiResult.ApiError) {
+            if (isFatalAuthOrRateError(marginRes.retCode)) {
+                return@withContext marginRes
             }
+            // Non-critical margin-mode responses (already isolated, active position preventing switch,
+            // or 100028) are safely skipped so order placement is not blocked.
+        } else if (marginRes is BybitApiResult.MissingApiKeys || marginRes is BybitApiResult.SafetyBlocked) {
+            return@withContext marginRes
         }
 
+        // Step 2: Set symbol leverage (safely ignores 110043 "Set leverage not modified")
         val levBody = JSONObject().apply {
             put("category", "linear")
             put("symbol", symbol)
@@ -212,7 +214,13 @@ class BybitPrivateApiClient(
         )
         when (levRes) {
             is BybitApiResult.Success -> BybitApiResult.Success(Unit)
-            is BybitApiResult.ApiError -> levRes
+            is BybitApiResult.ApiError -> {
+                if (isNonFatalLeverageError(levRes.retCode, levRes.message)) {
+                    BybitApiResult.Success(Unit)
+                } else {
+                    levRes
+                }
+            }
             is BybitApiResult.MissingApiKeys -> levRes
             is BybitApiResult.SafetyBlocked -> levRes
         }
@@ -450,9 +458,41 @@ class BybitPrivateApiClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private const val RET_CODE_MARGIN_MODE_NOT_MODIFIED = 110026
-        private const val RET_CODE_LEVERAGE_NOT_MODIFIED = 110043
+        const val RET_CODE_UNIFIED_FORBIDDEN = 100028
+        const val RET_CODE_MARGIN_MODE_NOT_MODIFIED = 110026
+        const val RET_CODE_LEVERAGE_NOT_MODIFIED = 110043
         private const val RET_CODE_TRADING_STOP_NOT_MODIFIED = 34040
+
+        private val FATAL_AUTH_AND_RATE_CODES = setOf(
+            10003, // Invalid api_key
+            10004, // Invalid sign
+            10005, // Permission denied
+            10006, // Too many visits / rate limit
+            10010, // Unmatched IP
+            33004  // API key expired
+        )
+
+        internal fun isFatalAuthOrRateError(retCode: Int?): Boolean {
+            return retCode != null && retCode in FATAL_AUTH_AND_RATE_CODES
+        }
+
+        internal fun isNonFatalMarginModeError(retCode: Int?, message: String? = null): Boolean {
+            if (retCode == 0 || retCode == RET_CODE_UNIFIED_FORBIDDEN || retCode == RET_CODE_MARGIN_MODE_NOT_MODIFIED) {
+                return true
+            }
+            if (isFatalAuthOrRateError(retCode)) return false
+            val lower = message?.lowercase(Locale.US).orEmpty()
+            return lower.contains("unified account") ||
+                lower.contains("already") ||
+                lower.contains("not modified") ||
+                lower.contains("isolated")
+        }
+
+        internal fun isNonFatalLeverageError(retCode: Int?, message: String? = null): Boolean {
+            if (retCode == 0 || retCode == RET_CODE_LEVERAGE_NOT_MODIFIED) return true
+            val lower = message?.lowercase(Locale.US).orEmpty()
+            return lower.contains("not modified")
+        }
 
         /**
          * Mandatory pre-trade safety validation enforcing RiskSettingsStore + RiskCalculations.

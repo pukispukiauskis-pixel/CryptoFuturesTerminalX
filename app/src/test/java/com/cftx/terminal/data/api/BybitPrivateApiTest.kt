@@ -3,8 +3,14 @@ package com.cftx.terminal.data.api
 import com.cftx.terminal.data.local.RiskSettings
 import com.cftx.terminal.domain.engine.TradeDirection
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -281,5 +287,111 @@ class BybitPrivateApiTest {
         assertEquals("LONG", positions[0].direction)
         assertEquals(20, positions[0].leverage)
         assertEquals("Isolated", positions[0].marginMode)
+    }
+
+    @Test
+    fun utaOrderFlow_usesSetMarginModeSkipsSwitchIsolatedHandles100028And110043() = runBlocking {
+        val calledPaths = mutableListOf<String>()
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                calledPaths.add(path)
+
+                val bodyJson = when (path) {
+                    // Simulate UTA returning 100028 or already isolated on set-margin-mode
+                    "/v5/account/set-margin-mode" ->
+                        """{"retCode":100028,"retMsg":"The API is forbidden for unified account"}"""
+                    // Simulate leverage already set (110043)
+                    "/v5/position/set-leverage" ->
+                        """{"retCode":110043,"retMsg":"Set leverage not modified"}"""
+                    "/v5/order/create" ->
+                        """{"retCode":0,"retMsg":"OK","result":{"orderId":"uta_order_987654"}}"""
+                    else ->
+                        """{"retCode":-1,"retMsg":"Unexpected endpoint $path"}"""
+                }
+
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(bodyJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val client = BybitPrivateApiClient(
+            credentialsProvider = { BybitCredentials("TEST_KEY", "TEST_SECRET") },
+            riskSettingsProvider = { RiskSettings(defaultLeverage = 5, maxLeverage = 20) },
+            baseUrl = "https://api.bybit.com",
+            httpClient = mockHttp
+        )
+
+        val result = client.openIsolatedPosition(
+            symbol = "SOLUSDT",
+            direction = TradeDirection.LONG,
+            leverage = 5,
+            qtyBase = 0.5,
+            entryPrice = 200.0,
+            stopLossPrice = 196.0,
+            takeProfitPrice = 208.0,
+            equityUsdt = 1_000.0,
+            availableBalanceUsdt = 500.0,
+            riskPercent = 1.0
+        )
+
+        assertTrue("Expected Success despite 100028 & 110043, got $result", result is BybitApiResult.Success)
+        assertEquals("uta_order_987654", (result as BybitApiResult.Success).data)
+        // Must NEVER call UTA-forbidden /v5/position/switch-isolated
+        assertFalse(calledPaths.contains("/v5/position/switch-isolated"))
+        assertEquals(
+            listOf("/v5/account/set-margin-mode", "/v5/position/set-leverage", "/v5/order/create"),
+            calledPaths
+        )
+    }
+
+    @Test
+    fun utaOrderFlow_fatalAuthErrorStillBlocksOrder() = runBlocking {
+        val calledPaths = mutableListOf<String>()
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                calledPaths.add(path)
+                val bodyJson = """{"retCode":10003,"retMsg":"API key is invalid."}"""
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(bodyJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val client = BybitPrivateApiClient(
+            credentialsProvider = { BybitCredentials("BAD_KEY", "BAD_SECRET") },
+            riskSettingsProvider = { RiskSettings(defaultLeverage = 5, maxLeverage = 20) },
+            baseUrl = "https://api.bybit.com",
+            httpClient = mockHttp
+        )
+
+        val result = client.openIsolatedPosition(
+            symbol = "SOLUSDT",
+            direction = TradeDirection.LONG,
+            leverage = 5,
+            qtyBase = 0.5,
+            entryPrice = 200.0,
+            stopLossPrice = 196.0,
+            takeProfitPrice = 208.0,
+            equityUsdt = 1_000.0,
+            availableBalanceUsdt = 500.0,
+            riskPercent = 1.0
+        )
+
+        assertTrue(result is BybitApiResult.ApiError)
+        assertEquals(10003, (result as BybitApiResult.ApiError).retCode)
+        assertFalse("Should not proceed to /v5/order/create after fatal auth error", calledPaths.contains("/v5/order/create"))
     }
 }
