@@ -53,5 +53,6 @@ data class PositionEntity(
     val feeUsdt: Double = 0.0,
     val closeReason: String? = null,
     val journalTagsCsv: String = "",
-    val journalNote: String = ""
+    val journalNote: String = "",
+    val tradingMode: String = "LIVE"
 )

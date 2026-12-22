@@ -19,6 +19,8 @@ import com.cftx.terminal.data.local.SignalInboxLogic
 import com.cftx.terminal.data.local.SignalInboxStore
 import com.cftx.terminal.data.local.StrategyFilterMode
 import com.cftx.terminal.data.local.TradeJournalDao
+import com.cftx.terminal.data.local.TradingMode
+import com.cftx.terminal.data.local.TradingModeStore
 import com.cftx.terminal.data.local.WatchlistStore
 import com.cftx.terminal.ui.screens.main.SignalSelectionRequest
 import com.cftx.terminal.domain.engine.IsolatedFuturesCalculation
@@ -72,6 +74,7 @@ data class SniperSignal(
 )
 
 data class SignalsUiState(
+    val tradingMode: TradingMode = TradingMode.LIVE,
     val balance: AccountBalanceSummary = AccountBalanceSummary(),
     val wsStatus: WsConnectionStatus = WsConnectionStatus.CONNECTING,
     val latencyMs: Long? = null,
@@ -111,7 +114,8 @@ class SignalsViewModel(
     private val tradeJournalDao: TradeJournalDao,
     private val riskSettingsStore: RiskSettingsStore,
     private val watchlistStore: WatchlistStore,
-    private val signalInboxStore: SignalInboxStore
+    private val signalInboxStore: SignalInboxStore,
+    private val tradingModeStore: TradingModeStore
 ) : ViewModel() {
 
     private val riskPresets = listOf(0.5, 1.0, 1.5, 2.0)
@@ -121,6 +125,7 @@ class SignalsViewModel(
 
     private val _uiState = MutableStateFlow(
         SignalsUiState(
+            tradingMode = tradingModeStore.currentMode(),
             watchlistSymbols = watchlistStore.currentSymbols(),
             strategyMode = riskSettingsStore.settings.value.strategyMode,
             riskPercent = riskSettingsStore.settings.value.defaultRiskPercent,
@@ -133,6 +138,7 @@ class SignalsViewModel(
     init {
         bybitPublicWebSocket.updateSymbols(watchlistStore.currentSymbols())
         bybitPublicWebSocket.connect()
+        observeTradingMode()
         observeSignalInbox()
         observeWatchlist()
         observeLiveMarketStream()
@@ -140,6 +146,40 @@ class SignalsViewModel(
         refreshWalletBalance()
         startExpiryTicker()
         startPeriodicScanner()
+    }
+
+    private fun observeTradingMode() {
+        viewModelScope.launch {
+            tradingModeStore.mode.collect { mode ->
+                val changed = mode != _uiState.value.tradingMode
+                _uiState.update { state ->
+                    if (changed) {
+                        val emptyBalance = AccountBalanceSummary()
+                        val calc = state.activeSignal?.let {
+                            compute(
+                                balance = emptyBalance,
+                                signal = it,
+                                leverage = state.leverage,
+                                riskPercent = state.riskPercent,
+                                sizingMode = state.sizingMode,
+                                fixedMarginUsdt = state.fixedMarginUsdt
+                            )
+                        }
+                        state.copy(
+                            tradingMode = mode,
+                            balance = emptyBalance,
+                            calculation = calc,
+                            actionBanner = null
+                        )
+                    } else {
+                        state.copy(tradingMode = mode)
+                    }
+                }
+                if (changed) {
+                    refreshWalletBalance()
+                }
+            }
+        }
     }
 
     private fun observeSignalInbox() {
@@ -571,7 +611,7 @@ class SignalsViewModel(
             if (!bybitPrivateApiClient.hasCredentials()) {
                 _uiState.update {
                     it.copy(
-                        actionBanner = "Connect Bybit API keys in Settings",
+                        actionBanner = bybitPrivateApiClient.missingKeysResult().message,
                         actionBannerIsError = false
                     )
                 }
@@ -818,7 +858,8 @@ class SignalsViewModel(
             }
         }
         return runCatching {
-            val localOpen = tradeJournalDao.getAllPositionsOnce().filter { it.isOpen }
+            val activeMode = tradingModeStore.currentMode().storageValue
+            val localOpen = tradeJournalDao.getPositionsByModeOnce(activeMode).filter { it.isOpen }
             SignalInboxLogic.extractOpenPositionSymbols(
                 localOpen.map { it.symbol to it.sizeBase }
             )
@@ -975,7 +1016,7 @@ class SignalsViewModel(
         if (!bybitPrivateApiClient.hasCredentials()) {
             _uiState.update {
                 it.copy(
-                    actionBanner = "Connect Bybit API keys in Settings",
+                    actionBanner = bybitPrivateApiClient.missingKeysResult().message,
                     actionBannerIsError = true
                 )
             }
@@ -994,9 +1035,11 @@ class SignalsViewModel(
             return
         }
 
+        val activeMode = tradingModeStore.currentMode()
+        val envTag = if (activeMode.isDemo) "Bybit Demo" else "Bybit Mainnet"
         _uiState.update {
             it.copy(
-                actionBanner = "Submitting ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated) to Bybit Mainnet…",
+                actionBanner = "Submitting ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated) to $envTag…",
                 actionBannerIsError = false
             )
         }
@@ -1037,15 +1080,17 @@ class SignalsViewModel(
                         riskAmountUsdt = calc.riskAmountUsdt,
                         riskRewardRatio = calc.riskRewardRatio,
                         isOpen = true,
-                        openedAtMs = now
+                        openedAtMs = now,
+                        tradingMode = activeMode.storageValue
                     )
                     tradeJournalDao.upsertPosition(posEntity)
                     if (!signal.isManual) {
                         signalInboxStore.markExecuted(signal.symbol, signal.direction.name, now)
                     }
+                    val modeSuffix = if (activeMode.isDemo) " [DEMO]" else ""
                     _uiState.update {
                         it.copy(
-                            actionBanner = "Order Executed: ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated) • ID ${result.data.take(10)}",
+                            actionBanner = "Order Executed$modeSuffix: ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated) • ID ${result.data.take(10)}",
                             actionBannerIsError = false
                         )
                     }
@@ -1128,7 +1173,7 @@ class SignalsViewModel(
         if (!bybitPrivateApiClient.hasCredentials()) {
             _uiState.update {
                 it.copy(
-                    actionBanner = "Connect Bybit API keys in Settings",
+                    actionBanner = bybitPrivateApiClient.missingKeysResult().message,
                     actionBannerIsError = true
                 )
             }
@@ -1207,7 +1252,8 @@ class SignalsViewModel(
         private val tradeJournalDao: TradeJournalDao,
         private val riskSettingsStore: RiskSettingsStore,
         private val watchlistStore: WatchlistStore,
-        private val signalInboxStore: SignalInboxStore
+        private val signalInboxStore: SignalInboxStore,
+        private val tradingModeStore: TradingModeStore
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1219,7 +1265,8 @@ class SignalsViewModel(
                 tradeJournalDao = tradeJournalDao,
                 riskSettingsStore = riskSettingsStore,
                 watchlistStore = watchlistStore,
-                signalInboxStore = signalInboxStore
+                signalInboxStore = signalInboxStore,
+                tradingModeStore = tradingModeStore
             ) as T
         }
     }

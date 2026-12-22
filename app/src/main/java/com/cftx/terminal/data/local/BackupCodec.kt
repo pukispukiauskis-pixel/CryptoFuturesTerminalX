@@ -115,6 +115,7 @@ object BackupCodec {
                                 p.closeReason?.let { put("closeReason", it) }
                                 put("journalTagsCsv", p.journalTagsCsv)
                                 put("journalNote", p.journalNote)
+                                put("tradingMode", p.tradingMode)
                             }
                         )
                     }
@@ -197,7 +198,8 @@ object BackupCodec {
                         feeUsdt = o.optDouble("feeUsdt", 0.0),
                         closeReason = if (o.has("closeReason") && !o.isNull("closeReason")) o.getString("closeReason") else null,
                         journalTagsCsv = o.optString("journalTagsCsv", ""),
-                        journalNote = o.optString("journalNote", "")
+                        journalNote = o.optString("journalNote", ""),
+                        tradingMode = TradingMode.fromStored(o.optString("tradingMode", "LIVE")).storageValue
                     )
                 )
             }

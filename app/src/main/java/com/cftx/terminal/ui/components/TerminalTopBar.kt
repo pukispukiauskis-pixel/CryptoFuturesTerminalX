@@ -32,6 +32,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cftx.terminal.data.api.WsConnectionStatus
+import com.cftx.terminal.data.local.TradingMode
 import com.cftx.terminal.ui.theme.CftxColors
 
 @Composable
@@ -40,27 +41,39 @@ fun TerminalTopBar(
     onNotificationClick: () -> Unit,
     wsStatus: WsConnectionStatus = WsConnectionStatus.CONNECTED,
     latencyMs: Long? = null,
+    tradingMode: TradingMode = TradingMode.LIVE,
+    onToggleTradingMode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val (dotColor, bgColor, borderColor, textColor) = when (wsStatus) {
-        WsConnectionStatus.CONNECTED -> Quad(
-            CftxColors.LongGreen,
-            CftxColors.LongGreenSurface,
-            CftxColors.LongGreenBorder,
-            CftxColors.LongGreen
-        )
-        WsConnectionStatus.CONNECTING -> Quad(
+    val isDemo = tradingMode == TradingMode.DEMO
+    val (dotColor, bgColor, borderColor, textColor) = if (isDemo) {
+        Quad(
             CftxColors.LiqOrange,
-            CftxColors.LiqOrangeSurface,
-            CftxColors.LiqOrange.copy(alpha = 0.45f),
+            CftxColors.LiqOrange.copy(alpha = 0.22f),
+            CftxColors.LiqOrange,
             CftxColors.LiqOrange
         )
-        WsConnectionStatus.DISCONNECTED -> Quad(
-            CftxColors.ShortRed,
-            CftxColors.ShortRedSurface,
-            CftxColors.ShortRed.copy(alpha = 0.45f),
-            CftxColors.ShortRed
-        )
+    } else {
+        when (wsStatus) {
+            WsConnectionStatus.CONNECTED -> Quad(
+                CftxColors.LongGreen,
+                CftxColors.LongGreenSurface,
+                CftxColors.LongGreenBorder,
+                CftxColors.LongGreen
+            )
+            WsConnectionStatus.CONNECTING -> Quad(
+                CftxColors.LiqOrange,
+                CftxColors.LiqOrangeSurface,
+                CftxColors.LiqOrange.copy(alpha = 0.45f),
+                CftxColors.LiqOrange
+            )
+            WsConnectionStatus.DISCONNECTED -> Quad(
+                CftxColors.ShortRed,
+                CftxColors.ShortRedSurface,
+                CftxColors.ShortRed.copy(alpha = 0.45f),
+                CftxColors.ShortRed
+            )
+        }
     }
 
     Column(
@@ -110,16 +123,17 @@ fun TerminalTopBar(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                // BYBIT MAINNET live WebSocket pill badge (green connected / orange connecting / red offline)
+                // Interactive BYBIT MAINNET (green) / BYBIT DEMO (bright orange) mode toggle badge
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(50))
                         .background(bgColor)
                         .border(
-                            width = 1.dp,
+                            width = if (isDemo) 1.3.dp else 1.dp,
                             color = borderColor,
                             shape = RoundedCornerShape(50)
                         )
+                        .clickable(onClick = onToggleTradingMode)
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -130,16 +144,17 @@ fun TerminalTopBar(
                             .background(dotColor)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
+                    val envLabel = if (isDemo) "BYBIT DEMO" else "BYBIT MAINNET"
                     val pillText = if (wsStatus == WsConnectionStatus.CONNECTED && latencyMs != null) {
-                        "BYBIT MAINNET • ${latencyMs}ms"
+                        "$envLabel • ${latencyMs}ms"
                     } else {
-                        "BYBIT MAINNET"
+                        envLabel
                     }
                     Text(
                         text = pillText,
                         color = textColor,
                         fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.ExtraBold,
                         letterSpacing = 0.5.sp
                     )
                 }
@@ -172,7 +187,35 @@ fun TerminalTopBar(
                 }
             }
         }
-        HorizontalDivider(thickness = 1.dp, color = CftxColors.Border)
+        if (isDemo) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(CftxColors.LiqOrange.copy(alpha = 0.16f))
+                    .clickable(onClick = onToggleTradingMode)
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "BYBIT DEMO ACTIVE • api-demo.bybit.com",
+                    color = CftxColors.LiqOrange,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.6.sp
+                )
+                Text(
+                    text = "TAP TO SWITCH →",
+                    color = CftxColors.LiqOrange,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+        HorizontalDivider(
+            thickness = 1.dp,
+            color = if (isDemo) CftxColors.LiqOrange.copy(alpha = 0.65f) else CftxColors.Border
+        )
     }
 }
 

@@ -78,6 +78,7 @@ import com.cftx.terminal.data.api.LinearInstrument
 import com.cftx.terminal.data.api.LiveTicker
 import com.cftx.terminal.data.api.WsConnectionStatus
 import com.cftx.terminal.data.local.StrategyFilterMode
+import com.cftx.terminal.data.local.TradingMode
 import com.cftx.terminal.domain.engine.IsolatedFuturesCalculation
 import com.cftx.terminal.domain.engine.LiquidationSafety
 import com.cftx.terminal.domain.engine.ManualSlBasis
@@ -113,7 +114,10 @@ fun SignalsScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // 1. Top Total Equity Balance Card (no Reset button)
-        BalanceOverviewCard(balance = uiState.balance)
+        BalanceOverviewCard(
+            balance = uiState.balance,
+            tradingMode = uiState.tradingMode
+        )
 
         // 2. Section Heading + "+ Coins" Watchlist Trigger + Live Scan Refresh Trigger
         Row(
@@ -218,6 +222,7 @@ fun SignalsScreen(
             val livePrice = uiState.liveTickers[activeSignal.symbol]?.lastPrice
             SniperSignalCard(
                 signal = activeSignal,
+                tradingMode = uiState.tradingMode,
                 livePrice = livePrice,
                 remainingSeconds = uiState.remainingSeconds,
                 leverage = uiState.leverage,
@@ -758,8 +763,10 @@ private fun LiveMarketPairRow(
 
 @Composable
 private fun BalanceOverviewCard(
-    balance: AccountBalanceSummary
+    balance: AccountBalanceSummary,
+    tradingMode: TradingMode
 ) {
+    val isDemo = tradingMode.isDemo
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -769,7 +776,7 @@ private fun BalanceOverviewCard(
                 width = 1.dp,
                 brush = Brush.verticalGradient(
                     colors = listOf(
-                        CftxColors.AccentPurple.copy(alpha = 0.40f),
+                        if (isDemo) CftxColors.LiqOrange.copy(alpha = 0.65f) else CftxColors.AccentPurple.copy(alpha = 0.40f),
                         CftxColors.Border
                     )
                 ),
@@ -777,13 +784,36 @@ private fun BalanceOverviewCard(
             )
             .padding(16.dp)
     ) {
-        Text(
-            text = "TOTAL EQUITY (USDT)",
-            color = CftxColors.TextSecondary,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.8.sp
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = if (isDemo) "DEMO EQUITY (USDT)" else "TOTAL EQUITY (USDT)",
+                color = if (isDemo) CftxColors.LiqOrange else CftxColors.TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.8.sp
+            )
+            if (isDemo) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(CftxColors.LiqOrange.copy(alpha = 0.18f))
+                        .border(1.dp, CftxColors.LiqOrange, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "BYBIT DEMO",
+                        color = CftxColors.LiqOrange,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.6.sp
+                    )
+                }
+            }
+        }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
             text = "$${formatPrice(balance.totalEquityUsdt)}",
@@ -869,6 +899,7 @@ private fun BalanceSubMetric(
 @Composable
 private fun SniperSignalCard(
     signal: SniperSignal,
+    tradingMode: TradingMode,
     livePrice: Double?,
     remainingSeconds: Int,
     leverage: Int,
@@ -1720,11 +1751,12 @@ private fun SniperSignalCard(
                     disabledContentColor = CftxColors.TextMuted
                 )
             ) {
+                val demoSuffix = if (tradingMode.isDemo) " (DEMO)" else ""
                 Text(
-                    text = "CONFIRM ${signal.direction.name} (${leverage}X)",
-                    fontSize = 12.5.sp,
+                    text = "CONFIRM ${signal.direction.name} (${leverage}X)$demoSuffix",
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 0.5.sp,
+                    letterSpacing = 0.4.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )

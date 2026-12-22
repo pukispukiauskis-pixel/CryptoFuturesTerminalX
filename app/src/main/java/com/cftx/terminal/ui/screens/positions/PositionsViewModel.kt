@@ -15,11 +15,15 @@ import com.cftx.terminal.data.api.RoomLocalPositionStore
 import com.cftx.terminal.data.local.PositionEntity
 import com.cftx.terminal.data.local.TradeJournalDao
 import com.cftx.terminal.data.local.TradeJournalEntity
+import com.cftx.terminal.data.local.TradingMode
+import com.cftx.terminal.data.local.TradingModeStore
 import com.cftx.terminal.ui.components.ChartPriceLine
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -31,6 +35,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 data class PositionsUiState(
+    val tradingMode: TradingMode = TradingMode.LIVE,
     val totalEquityUsdt: Double = 0.0,
     val walletAvailableUsdt: Double? = null,
     val walletMarginUsdt: Double? = null,
@@ -193,15 +198,18 @@ object PositionsCalculations {
     }
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class PositionsViewModel(
     private val bybitPublicWebSocket: BybitPublicWebSocket,
     private val bybitMarketClient: BybitMarketClient,
     private val bybitPrivateApiClient: BybitPrivateApiClient,
-    private val tradeJournalDao: TradeJournalDao
+    private val tradeJournalDao: TradeJournalDao,
+    private val tradingModeStore: TradingModeStore
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
         PositionsUiState(
+            tradingMode = tradingModeStore.currentMode(),
             fundingCountdown = PositionsCalculations.formatFundingCountdown(
                 PositionsCalculations.millisecondsUntilNextBybitFunding(System.currentTimeMillis())
             )
@@ -220,6 +228,7 @@ class PositionsViewModel(
 
     init {
         bybitPublicWebSocket.connect()
+        observeTradingModeChanges()
         observeOpenPositions()
         observeLiveMarketStream()
         startFundingCountdownTicker()
@@ -227,6 +236,31 @@ class PositionsViewModel(
         loadJournalForKey(DEFAULT_JOURNAL_KEY)
         syncAccountAndPositionsFromBybit(showFeedbackIfSynced = false)
         startPeriodicPositionSync()
+    }
+
+    private fun observeTradingModeChanges() {
+        viewModelScope.launch {
+            tradingModeStore.mode.collect { mode ->
+                val changed = mode != _uiState.value.tradingMode
+                _uiState.update { state ->
+                    if (changed) {
+                        state.copy(
+                            tradingMode = mode,
+                            totalEquityUsdt = 0.0,
+                            walletAvailableUsdt = null,
+                            walletMarginUsdt = null,
+                            todayPnlPercent = 0.0,
+                            statusBanner = null
+                        )
+                    } else {
+                        state.copy(tradingMode = mode)
+                    }
+                }
+                if (changed) {
+                    syncAccountAndPositionsFromBybit(showFeedbackIfSynced = false)
+                }
+            }
+        }
     }
 
     fun setScreenActive(active: Boolean) {
@@ -258,7 +292,7 @@ class PositionsViewModel(
                 if (showFeedbackIfSynced) {
                     _uiState.update {
                         it.copy(
-                            statusBanner = "Connect Bybit API keys in Settings",
+                            statusBanner = bybitPrivateApiClient.missingKeysResult().message,
                             statusBannerIsError = false
                         )
                     }
@@ -266,6 +300,7 @@ class PositionsViewModel(
                 return@launch
             }
 
+            val activeMode = tradingModeStore.currentMode()
             syncMutex.withLock {
                 _uiState.update { it.copy(isSyncingPositions = true) }
                 try {
@@ -305,7 +340,8 @@ class PositionsViewModel(
                     }
 
                     val report = positionSyncEngine.syncWithExchange(
-                        equityUsdtHint = _uiState.value.totalEquityUsdt
+                        equityUsdtHint = _uiState.value.totalEquityUsdt,
+                        tradingMode = activeMode
                     )
                     when {
                         report.closedOnExchange.isNotEmpty() -> {
@@ -328,10 +364,11 @@ class PositionsViewModel(
                             }
                         }
                         showFeedbackIfSynced -> {
+                            val envName = if (activeMode.isDemo) "Bybit Demo" else "Bybit Mainnet"
                             val msg = if (report.syncedOpenCount == 0) {
-                                "Sinchronizuota su Bybit: atvirų pozicijų nėra."
+                                "Sinchronizuota su $envName: atvirų pozicijų nėra."
                             } else {
-                                "Sinchronizuota su Bybit: ${report.syncedOpenCount} aktyvi pozicija."
+                                "Sinchronizuota su $envName: ${report.syncedOpenCount} aktyvi pozicija."
                             }
                             _uiState.update {
                                 it.copy(
@@ -354,7 +391,8 @@ class PositionsViewModel(
             try {
                 val report = positionSyncEngine.handlePositionZero110017(
                     targetPosition = pos,
-                    equityUsdtHint = _uiState.value.totalEquityUsdt
+                    equityUsdtHint = _uiState.value.totalEquityUsdt,
+                    tradingMode = tradingModeStore.currentMode()
                 )
                 val noticeText = if (report.closedOnExchange.isNotEmpty()) {
                     report.closedOnExchange.joinToString("\n") { it.formatBanner() }
@@ -376,7 +414,11 @@ class PositionsViewModel(
 
     private fun observeOpenPositions() {
         viewModelScope.launch {
-            tradeJournalDao.observeOpenPositions().collect { openList ->
+            tradingModeStore.mode
+                .flatMapLatest { mode ->
+                    tradeJournalDao.observeOpenPositionsByMode(mode.storageValue)
+                }
+                .collect { openList ->
                 val active = openList.firstOrNull()
                 val symbol = active?.symbol ?: "BTCUSDT"
                 val journalKey = active?.id ?: DEFAULT_JOURNAL_KEY
@@ -863,7 +905,8 @@ class PositionsViewModel(
         private val bybitPublicWebSocket: BybitPublicWebSocket,
         private val bybitMarketClient: BybitMarketClient,
         private val bybitPrivateApiClient: BybitPrivateApiClient,
-        private val tradeJournalDao: TradeJournalDao
+        private val tradeJournalDao: TradeJournalDao,
+        private val tradingModeStore: TradingModeStore
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -871,7 +914,8 @@ class PositionsViewModel(
                 bybitPublicWebSocket = bybitPublicWebSocket,
                 bybitMarketClient = bybitMarketClient,
                 bybitPrivateApiClient = bybitPrivateApiClient,
-                tradeJournalDao = tradeJournalDao
+                tradeJournalDao = tradeJournalDao,
+                tradingModeStore = tradingModeStore
             ) as T
         }
     }

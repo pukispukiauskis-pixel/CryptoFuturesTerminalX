@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.cftx.terminal.BuildConfig
 import com.cftx.terminal.data.local.StrategyFilterMode
+import com.cftx.terminal.data.local.TradingMode
 import com.cftx.terminal.data.update.UpdateState
 import com.cftx.terminal.domain.engine.ApiKeyStatus
 import com.cftx.terminal.ui.components.BybitApiKeysDialog
@@ -96,7 +97,9 @@ fun SettingsScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
-    val isApiConnected = uiState.apiKeyStatus == ApiKeyStatus.VERIFIED_ENCRYPTED
+    val isLiveApiConnected = uiState.apiKeyStatus == ApiKeyStatus.VERIFIED_ENCRYPTED
+    val isDemoApiConnected = uiState.demoApiKeyStatus == ApiKeyStatus.VERIFIED_ENCRYPTED
+    val isDemoActive = uiState.tradingMode == TradingMode.DEMO
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -203,109 +206,145 @@ fun SettingsScreen(
             letterSpacing = 0.9.sp
         )
 
-        // SECTION 1: Bybit API & Security
+        // SECTION 1: Bybit API & Security (with DEMO / LIVE switcher & separate encrypted keys)
         CollapsibleSettingsSection(
             title = "Bybit API & Security",
-            subtitle = if (isApiConnected) "CONNECTED • ${uiState.maskedApiKey ?: "AES-256"}" else "NOT CONFIGURED",
-            subtitleColor = if (isApiConnected) CftxColors.LongGreen else CftxColors.LiqOrange,
+            subtitle = if (isDemoActive) {
+                if (isDemoApiConnected) "DEMO MODE • ${uiState.maskedDemoApiKey ?: "AES-256"}" else "DEMO MODE • KEYS NOT CONFIGURED"
+            } else {
+                if (isLiveApiConnected) "LIVE MAINNET • ${uiState.maskedApiKey ?: "AES-256"}" else "LIVE MAINNET • NOT CONFIGURED"
+            },
+            subtitleColor = if (isDemoActive) CftxColors.LiqOrange else if (isLiveApiConnected) CftxColors.LongGreen else CftxColors.LiqOrange,
             icon = Icons.Outlined.Key,
-            iconTint = CftxColors.LiqOrange,
+            iconTint = if (isDemoActive) CftxColors.LiqOrange else CftxColors.LongGreen,
             expanded = apiExpanded,
             onToggle = { apiExpanded = !apiExpanded }
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column {
-                    Text(
-                        text = "API Keys Status",
-                        color = CftxColors.TextSecondary,
-                        fontSize = 11.5.sp
+            // Trading Mode Switcher: DEMO (api-demo.bybit.com) vs LIVE (api.bybit.com)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (isDemoActive) CftxColors.LiqOrange.copy(alpha = 0.12f) else CftxColors.InputSurface)
+                    .border(
+                        width = 1.dp,
+                        color = if (isDemoActive) CftxColors.LiqOrange.copy(alpha = 0.65f) else CftxColors.Border,
+                        shape = RoundedCornerShape(12.dp)
                     )
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (isApiConnected) CftxColors.LongGreenSurface else CftxColors.LiqOrangeSurface)
-                            .border(
-                                width = 1.dp,
-                                color = if (isApiConnected) CftxColors.LongGreenBorder else CftxColors.LiqOrange.copy(alpha = 0.5f),
-                                shape = RoundedCornerShape(6.dp)
-                            )
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                    ) {
+                    .padding(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isApiConnected) "CONNECTED" else "NOT CONFIGURED",
-                            color = if (isApiConnected) CftxColors.LongGreen else CftxColors.LiqOrange,
+                            text = "TRADING ENVIRONMENT",
+                            color = CftxColors.TextSecondary,
                             fontSize = 10.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = 0.6.sp
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.7.sp
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = if (isDemoActive) "BYBIT DEMO (api-demo.bybit.com)" else "BYBIT LIVE MAINNET (api.bybit.com)",
+                            color = if (isDemoActive) CftxColors.LiqOrange else CftxColors.LongGreen,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = viewModel::pingMainnet,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, CftxColors.Border),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = null,
+                            tint = CftxColors.TextSecondary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = uiState.latencyMs?.let { "${it}ms" } ?: "PING",
+                            color = CftxColors.TextPrimary,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold
                         )
                     }
                 }
 
-                OutlinedButton(
-                    onClick = viewModel::pingMainnet,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, CftxColors.Border),
-                    modifier = Modifier.height(34.dp)
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Refresh,
-                        contentDescription = null,
-                        tint = CftxColors.TextSecondary,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = uiState.latencyMs?.let { "${it}ms" } ?: "PING",
-                        color = CftxColors.TextPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    TradingMode.entries.forEach { modeOption ->
+                        val selected = uiState.tradingMode == modeOption
+                        val accent = if (modeOption == TradingMode.DEMO) CftxColors.LiqOrange else CftxColors.LongGreen
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (selected) accent.copy(alpha = 0.22f) else CftxColors.Card)
+                                .border(
+                                    width = if (selected) 1.3.dp else 1.dp,
+                                    color = if (selected) accent else CftxColors.Border,
+                                    shape = RoundedCornerShape(9.dp)
+                                )
+                                .clickable { viewModel.requestTradingMode(modeOption) }
+                                .padding(vertical = 8.dp, horizontal = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = if (modeOption == TradingMode.DEMO) "DEMO" else "LIVE",
+                                color = if (selected) accent else CftxColors.TextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.8.sp
+                            )
+                            Text(
+                                text = if (modeOption == TradingMode.DEMO) "api-demo.bybit.com" else "api.bybit.com",
+                                color = if (selected) CftxColors.TextPrimary else CftxColors.TextMuted,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
                 }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = viewModel::openApiKeysDialog,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(40.dp),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = CftxColors.AccentPurple)
-                ) {
-                    Text(
-                        text = if (isApiConnected) "UPDATE API KEYS" else "CONNECT API KEYS",
-                        color = CftxColors.TextPrimary,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                }
+            // 1A. LIVE Mainnet API Keys Card
+            ApiKeysEnvironmentCard(
+                title = "Bybit Mainnet (LIVE) API Keys",
+                endpointHint = "https://api.bybit.com",
+                isConnected = isLiveApiConnected,
+                maskedKey = uiState.maskedApiKey,
+                accentColor = CftxColors.LongGreen,
+                buttonColor = CftxColors.AccentPurple,
+                onConnectOrUpdate = { viewModel.openApiKeysDialog(TradingMode.LIVE) },
+                onDelete = { viewModel.requestDeleteApiKeys(TradingMode.LIVE) }
+            )
 
-                if (isApiConnected) {
-                    OutlinedButton(
-                        onClick = viewModel::requestDeleteApiKeys,
-                        modifier = Modifier.height(40.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, CftxColors.ShortRed.copy(alpha = 0.6f))
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.DeleteOutline,
-                            contentDescription = "Delete API Keys",
-                            tint = CftxColors.ShortRed,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-            }
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // 1B. DEMO API Keys Card (stored separately in SecureVault)
+            ApiKeysEnvironmentCard(
+                title = "Bybit Demo API Keys",
+                endpointHint = "https://api-demo.bybit.com",
+                isConnected = isDemoApiConnected,
+                maskedKey = uiState.maskedDemoApiKey,
+                accentColor = CftxColors.LiqOrange,
+                buttonColor = CftxColors.LiqOrange,
+                onConnectOrUpdate = { viewModel.openApiKeysDialog(TradingMode.DEMO) },
+                onDelete = { viewModel.requestDeleteApiKeys(TradingMode.DEMO) }
+            )
 
             Spacer(modifier = Modifier.height(12.dp))
             HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
@@ -1083,17 +1122,22 @@ fun SettingsScreen(
         Spacer(modifier = Modifier.height(6.dp))
     }
 
-    if (uiState.showApiKeysDialog) {
+    val editingMode = uiState.editingKeysForMode
+    if (editingMode != null) {
+        val hasKeys = if (editingMode == TradingMode.DEMO) isDemoApiConnected else isLiveApiConnected
         BybitApiKeysDialog(
-            initialApiKey = viewModel.getStoredApiKeyForEdit(),
-            hasExistingKeys = isApiConnected,
-            onSave = viewModel::saveApiKeys,
-            onClear = viewModel::deleteApiKeys,
+            initialApiKey = viewModel.getStoredApiKeyForEdit(editingMode),
+            hasExistingKeys = hasKeys,
+            tradingMode = editingMode,
+            onSave = { key, secret -> viewModel.saveApiKeys(editingMode, key, secret) },
+            onClear = { viewModel.deleteApiKeys(editingMode) },
             onDismiss = viewModel::dismissApiKeysDialog
         )
     }
 
-    if (uiState.showDeleteKeysConfirm) {
+    val deletingMode = uiState.deletingKeysForMode
+    if (deletingMode != null) {
+        val envTitle = if (deletingMode == TradingMode.DEMO) "Bybit Demo" else "Bybit Mainnet"
         AlertDialog(
             onDismissRequest = viewModel::dismissDeleteApiKeys,
             containerColor = CftxColors.Card,
@@ -1101,21 +1145,21 @@ fun SettingsScreen(
             textContentColor = CftxColors.TextSecondary,
             title = {
                 Text(
-                    text = "Delete Bybit API Keys?",
+                    text = "Delete $envTitle API Keys?",
                     fontWeight = FontWeight.Bold,
                     fontSize = 16.sp
                 )
             },
             text = {
                 Text(
-                    text = "This permanently removes your encrypted Bybit Mainnet API Key and Secret from this device's AndroidKeyStore vault.",
+                    text = "This permanently removes your encrypted $envTitle API Key and Secret from this device's AndroidKeyStore vault.",
                     fontSize = 13.sp,
                     lineHeight = 19.sp
                 )
             },
             confirmButton = {
                 Button(
-                    onClick = viewModel::deleteApiKeys,
+                    onClick = { viewModel.deleteApiKeys(deletingMode) },
                     colors = ButtonDefaults.buttonColors(containerColor = CftxColors.ShortRed),
                     shape = RoundedCornerShape(8.dp)
                 ) {
@@ -1136,6 +1180,152 @@ fun SettingsScreen(
                 }
             }
         )
+    }
+
+    if (uiState.showConfirmLiveModeDialog) {
+        AlertDialog(
+            onDismissRequest = viewModel::dismissSwitchToLiveDialog,
+            containerColor = CftxColors.Card,
+            titleContentColor = CftxColors.TextPrimary,
+            textContentColor = CftxColors.TextSecondary,
+            title = {
+                Text(
+                    text = "Perjungti į LIVE Mainnet?",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+            },
+            text = {
+                Text(
+                    text = "Visi nauji orderiai bus vykdomi tikrais pinigais Bybit Mainnet (api.bybit.com). Ar tikrai norite išeiti iš DEMO režimo?",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = viewModel::confirmSwitchToLive,
+                    colors = ButtonDefaults.buttonColors(containerColor = CftxColors.LongGreen),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = "SWITCH TO LIVE",
+                        color = CftxColors.Background,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 12.sp
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::dismissSwitchToLiveDialog) {
+                    Text(
+                        text = "STAY IN DEMO",
+                        color = CftxColors.LiqOrange,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ApiKeysEnvironmentCard(
+    title: String,
+    endpointHint: String,
+    isConnected: Boolean,
+    maskedKey: String?,
+    accentColor: Color,
+    buttonColor: Color,
+    onConnectOrUpdate: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(CftxColors.InputSurface)
+            .border(1.dp, CftxColors.Border, RoundedCornerShape(12.dp))
+            .padding(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    color = CftxColors.TextPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = if (isConnected && !maskedKey.isNullOrBlank()) "$endpointHint • $maskedKey" else endpointHint,
+                    color = CftxColors.TextMuted,
+                    fontSize = 10.5.sp
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (isConnected) accentColor.copy(alpha = 0.16f) else CftxColors.Card)
+                    .border(
+                        width = 1.dp,
+                        color = if (isConnected) accentColor.copy(alpha = 0.6f) else CftxColors.Border,
+                        shape = RoundedCornerShape(6.dp)
+                    )
+                    .padding(horizontal = 7.dp, vertical = 3.dp)
+            ) {
+                Text(
+                    text = if (isConnected) "CONNECTED" else "NOT SET",
+                    color = if (isConnected) accentColor else CftxColors.TextMuted,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.5.sp
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = onConnectOrUpdate,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = buttonColor)
+            ) {
+                Text(
+                    text = if (isConnected) "UPDATE KEYS" else "CONNECT KEYS",
+                    color = if (buttonColor == CftxColors.LiqOrange) CftxColors.Background else CftxColors.TextPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+
+            if (isConnected) {
+                OutlinedButton(
+                    onClick = onDelete,
+                    modifier = Modifier.height(38.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, CftxColors.ShortRed.copy(alpha = 0.6f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = "Delete API Keys",
+                        tint = CftxColors.ShortRed,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+            }
+        }
     }
 }
 

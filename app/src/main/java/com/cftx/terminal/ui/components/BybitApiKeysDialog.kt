@@ -39,20 +39,33 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.cftx.terminal.data.local.TradingMode
 import com.cftx.terminal.ui.theme.CftxColors
 
 @Composable
 fun BybitApiKeysDialog(
     initialApiKey: String,
     hasExistingKeys: Boolean,
+    tradingMode: TradingMode = TradingMode.LIVE,
     onSave: (apiKey: String, apiSecret: String) -> Unit,
     onClear: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    var apiKey by remember { mutableStateOf(initialApiKey) }
-    var apiSecret by remember { mutableStateOf("") }
+    var apiKey by remember(initialApiKey, tradingMode) { mutableStateOf(initialApiKey) }
+    var apiSecret by remember(tradingMode) { mutableStateOf("") }
     var showSecret by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
+
+    val isDemo = tradingMode == TradingMode.DEMO
+    val accentColor = if (isDemo) CftxColors.LiqOrange else CftxColors.AccentPurple
+    val titleText = if (isDemo) "BYBIT DEMO API KEYS" else "BYBIT MAINNET API KEYS"
+    val descriptionText = if (isDemo) {
+        "Keys are encrypted locally with AES-256-GCM and used strictly for Bybit Demo Trading (https://api-demo.bybit.com)."
+    } else {
+        "Keys are encrypted locally with hardware-backed AES-256-GCM (AndroidKeyStore) and used for Bybit Mainnet (https://api.bybit.com)."
+    }
+    val keyLabel = if (isDemo) "BYBIT DEMO API KEY" else "BYBIT MAINNET API KEY"
+    val secretLabel = if (isDemo) "BYBIT DEMO API SECRET" else "BYBIT MAINNET API SECRET"
 
     Dialog(onDismissRequest = onDismiss) {
         Column(
@@ -72,7 +85,7 @@ fun BybitApiKeysDialog(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "BYBIT MAINNET API KEYS",
+                    text = titleText,
                     color = CftxColors.TextPrimary,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
@@ -82,7 +95,7 @@ fun BybitApiKeysDialog(
 
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Keys are encrypted locally with hardware-backed AES-256-GCM (AndroidKeyStore) and never leave your device except for signed Bybit V5 requests.",
+                text = descriptionText,
                 color = CftxColors.TextSecondary,
                 fontSize = 12.sp,
                 lineHeight = 17.sp
@@ -96,7 +109,7 @@ fun BybitApiKeysDialog(
                     apiKey = it
                     validationError = null
                 },
-                label = { Text("BYBIT API KEY", fontSize = 11.sp) },
+                label = { Text(keyLabel, fontSize = 11.sp) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -121,7 +134,7 @@ fun BybitApiKeysDialog(
                     apiSecret = it
                     validationError = null
                 },
-                label = { Text("BYBIT API SECRET", fontSize = 11.sp) },
+                label = { Text(secretLabel, fontSize = 11.sp) },
                 singleLine = true,
                 visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
@@ -199,7 +212,11 @@ fun BybitApiKeysDialog(
                 Button(
                     onClick = {
                         if (apiKey.trim().length < 8 || apiSecret.trim().length < 8) {
-                            validationError = "Enter a valid Bybit Mainnet API Key and Secret."
+                            validationError = if (isDemo) {
+                                "Enter a valid Bybit Demo API Key and Secret."
+                            } else {
+                                "Enter a valid Bybit Mainnet API Key and Secret."
+                            }
                         } else {
                             onSave(apiKey.trim(), apiSecret.trim())
                         }
@@ -208,7 +225,7 @@ fun BybitApiKeysDialog(
                         .weight(1f)
                         .height(44.dp),
                     shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = CftxColors.AccentPurple)
+                    colors = ButtonDefaults.buttonColors(containerColor = accentColor)
                 ) {
                     Text(
                         text = "ENCRYPT & SAVE",

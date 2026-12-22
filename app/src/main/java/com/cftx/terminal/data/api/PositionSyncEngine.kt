@@ -3,6 +3,7 @@ package com.cftx.terminal.data.api
 import com.cftx.terminal.data.local.PositionEntity
 import com.cftx.terminal.data.local.TradeJournalDao
 import com.cftx.terminal.data.local.TradeJournalEntity
+import com.cftx.terminal.data.local.TradingMode
 import java.util.Locale
 import kotlin.math.abs
 
@@ -78,7 +79,8 @@ class PositionSyncEngine(
 
     suspend fun syncWithExchange(
         equityUsdtHint: Double = 0.0,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        tradingMode: TradingMode = TradingMode.LIVE
     ): PositionSyncReport {
         if (!remoteSource.hasCredentials()) {
             return PositionSyncReport(
@@ -101,7 +103,9 @@ class PositionSyncEngine(
             }
         }
 
-        val localOpenPositions = localStore.getAllPositionsOnce().filter { it.isOpen }
+        val localOpenPositions = localStore.getAllPositionsOnce().filter {
+            it.isOpen && it.tradingMode.equals(tradingMode.storageValue, ignoreCase = true)
+        }
         val remoteByKey = liveRemotePositions.associateBy { positionKey(it.symbol, it.direction) }
         val localByKey = localOpenPositions.associateBy { positionKey(it.symbol, it.direction) }
 
@@ -116,7 +120,7 @@ class PositionSyncEngine(
             }
         }
 
-        // 2. Upsert all live Bybit open positions as authoritative Single Source of Truth
+        // 2. Upsert all live Bybit open positions as authoritative Single Source of Truth for this mode
         for (remote in liveRemotePositions) {
             val key = positionKey(remote.symbol, remote.direction)
             val existing = localByKey[key]
@@ -124,7 +128,8 @@ class PositionSyncEngine(
                 remote = remote,
                 existing = existing,
                 equityUsdtHint = equityUsdtHint,
-                nowMs = nowMs
+                nowMs = nowMs,
+                tradingMode = tradingMode
             )
             localStore.upsertPosition(merged)
         }
@@ -143,9 +148,14 @@ class PositionSyncEngine(
     suspend fun handlePositionZero110017(
         targetPosition: PositionEntity,
         equityUsdtHint: Double = 0.0,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        tradingMode: TradingMode = TradingMode.fromStored(targetPosition.tradingMode)
     ): PositionSyncReport {
-        val syncReport = syncWithExchange(equityUsdtHint = equityUsdtHint, nowMs = nowMs)
+        val syncReport = syncWithExchange(
+            equityUsdtHint = equityUsdtHint,
+            nowMs = nowMs,
+            tradingMode = tradingMode
+        )
         val stillLocalOpen = localStore.getAllPositionsOnce().firstOrNull {
             it.id == targetPosition.id && it.isOpen
         }
@@ -277,7 +287,8 @@ class PositionSyncEngine(
         remote: BybitOpenPosition,
         existing: PositionEntity?,
         equityUsdtHint: Double,
-        nowMs: Long
+        nowMs: Long,
+        tradingMode: TradingMode
     ): PositionEntity {
         val isLong = remote.direction.equals("LONG", ignoreCase = true)
         val sl = if (remote.stopLossPrice > 0.0) remote.stopLossPrice else existing?.stopLossPrice ?: 0.0
@@ -293,8 +304,11 @@ class PositionSyncEngine(
         val riskPct = (riskUsdt / equity) * 100.0
 
         return PositionEntity(
-            id = existing?.takeIf { it.symbol.equals(remote.symbol, ignoreCase = true) && it.isOpen }?.id
-                ?: "bybit_${remote.symbol}_${remote.direction}",
+            id = existing?.takeIf {
+                it.symbol.equals(remote.symbol, ignoreCase = true) &&
+                    it.isOpen &&
+                    it.tradingMode.equals(tradingMode.storageValue, ignoreCase = true)
+            }?.id ?: "bybit_${tradingMode.storageValue}_${remote.symbol}_${remote.direction}",
             symbol = remote.symbol,
             baseAsset = remote.baseAsset,
             direction = remote.direction,
@@ -316,7 +330,8 @@ class PositionSyncEngine(
             isOpen = true,
             openedAtMs = existing?.openedAtMs ?: nowMs,
             journalTagsCsv = existing?.journalTagsCsv ?: "",
-            journalNote = existing?.journalNote ?: ""
+            journalNote = existing?.journalNote ?: "",
+            tradingMode = tradingMode.storageValue
         )
     }
 

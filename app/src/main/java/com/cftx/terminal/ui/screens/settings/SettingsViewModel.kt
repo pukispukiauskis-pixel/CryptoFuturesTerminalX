@@ -12,6 +12,8 @@ import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.local.SignalAlertStore
 import com.cftx.terminal.data.local.StrategyFilterMode
 import com.cftx.terminal.data.local.TradeJournalDao
+import com.cftx.terminal.data.local.TradingMode
+import com.cftx.terminal.data.local.TradingModeStore
 import com.cftx.terminal.data.notifications.BackgroundScannerScheduler
 import com.cftx.terminal.data.notifications.SignalNotificationManager
 import com.cftx.terminal.data.update.ApkInstaller
@@ -26,8 +28,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class SettingsUiState(
+    val tradingMode: TradingMode = TradingMode.LIVE,
     val apiKeyStatus: ApiKeyStatus = ApiKeyStatus.NOT_CONFIGURED,
     val maskedApiKey: String? = null,
+    val demoApiKeyStatus: ApiKeyStatus = ApiKeyStatus.NOT_CONFIGURED,
+    val maskedDemoApiKey: String? = null,
     val biometricEnabled: Boolean = true,
     val mainnetReachable: Boolean = false,
     val latencyMs: Long? = null,
@@ -35,8 +40,9 @@ data class SettingsUiState(
     val backgroundAlertsEnabled: Boolean = false,
     val alertFeedback: String? = null,
     val alertFeedbackIsError: Boolean = false,
-    val showApiKeysDialog: Boolean = false,
-    val showDeleteKeysConfirm: Boolean = false,
+    val editingKeysForMode: TradingMode? = null,
+    val deletingKeysForMode: TradingMode? = null,
+    val showConfirmLiveModeDialog: Boolean = false,
     val backupFeedback: String? = null,
     val backupIsError: Boolean = false,
     val installFeedback: String? = null
@@ -44,6 +50,7 @@ data class SettingsUiState(
 
 class SettingsViewModel(
     private val secureVault: SecureVault,
+    private val tradingModeStore: TradingModeStore,
     private val riskSettingsStore: RiskSettingsStore,
     private val signalAlertStore: SignalAlertStore,
     private val signalNotificationManager: SignalNotificationManager,
@@ -55,12 +62,19 @@ class SettingsViewModel(
 
     private val _uiState = MutableStateFlow(
         SettingsUiState(
+            tradingMode = tradingModeStore.currentMode(),
             apiKeyStatus = if (secureVault.hasBybitCredentials()) {
                 ApiKeyStatus.VERIFIED_ENCRYPTED
             } else {
                 ApiKeyStatus.NOT_CONFIGURED
             },
             maskedApiKey = secureVault.getMaskedBybitKey(),
+            demoApiKeyStatus = if (secureVault.hasDemoCredentials()) {
+                ApiKeyStatus.VERIFIED_ENCRYPTED
+            } else {
+                ApiKeyStatus.NOT_CONFIGURED
+            },
+            maskedDemoApiKey = secureVault.getMaskedDemoKey(),
             biometricEnabled = secureVault.isBiometricEnabled(),
             riskSettings = riskSettingsStore.settings.value,
             backgroundAlertsEnabled = signalAlertStore.backgroundAlertsEnabled.value
@@ -71,8 +85,17 @@ class SettingsViewModel(
     val updateState: StateFlow<UpdateState> = updateChecker.state
 
     init {
+        observeTradingMode()
         observeRiskSettings()
         pingMainnet()
+    }
+
+    private fun observeTradingMode() {
+        viewModelScope.launch {
+            tradingModeStore.mode.collect { mode ->
+                _uiState.update { it.copy(tradingMode = mode) }
+            }
+        }
     }
 
     private fun observeRiskSettings() {
@@ -95,44 +118,86 @@ class SettingsViewModel(
         }
     }
 
-    fun openApiKeysDialog() {
-        _uiState.update { it.copy(showApiKeysDialog = true) }
-    }
-
-    fun dismissApiKeysDialog() {
-        _uiState.update { it.copy(showApiKeysDialog = false) }
-    }
-
-    fun requestDeleteApiKeys() {
-        _uiState.update { it.copy(showDeleteKeysConfirm = true) }
-    }
-
-    fun dismissDeleteApiKeys() {
-        _uiState.update { it.copy(showDeleteKeysConfirm = false) }
-    }
-
-    fun getStoredApiKeyForEdit(): String = secureVault.getBybitApiKey().orEmpty()
-
-    fun saveApiKeys(apiKey: String, apiSecret: String) {
-        secureVault.saveBybitCredentials(apiKey, apiSecret)
-        _uiState.update {
-            it.copy(
-                showApiKeysDialog = false,
-                apiKeyStatus = ApiKeyStatus.VERIFIED_ENCRYPTED,
-                maskedApiKey = secureVault.getMaskedBybitKey()
-            )
+    fun requestTradingMode(target: TradingMode) {
+        if (target == tradingModeStore.currentMode()) return
+        if (target == TradingMode.LIVE) {
+            _uiState.update { it.copy(showConfirmLiveModeDialog = true) }
+        } else {
+            tradingModeStore.setMode(TradingMode.DEMO)
         }
     }
 
-    fun deleteApiKeys() {
-        secureVault.clearBybitCredentials()
-        _uiState.update {
-            it.copy(
-                showApiKeysDialog = false,
-                showDeleteKeysConfirm = false,
-                apiKeyStatus = ApiKeyStatus.NOT_CONFIGURED,
-                maskedApiKey = null
-            )
+    fun confirmSwitchToLive() {
+        _uiState.update { it.copy(showConfirmLiveModeDialog = false) }
+        tradingModeStore.setMode(TradingMode.LIVE)
+    }
+
+    fun dismissSwitchToLiveDialog() {
+        _uiState.update { it.copy(showConfirmLiveModeDialog = false) }
+    }
+
+    fun openApiKeysDialog(mode: TradingMode) {
+        _uiState.update { it.copy(editingKeysForMode = mode) }
+    }
+
+    fun dismissApiKeysDialog() {
+        _uiState.update { it.copy(editingKeysForMode = null) }
+    }
+
+    fun requestDeleteApiKeys(mode: TradingMode) {
+        _uiState.update { it.copy(deletingKeysForMode = mode) }
+    }
+
+    fun dismissDeleteApiKeys() {
+        _uiState.update { it.copy(deletingKeysForMode = null) }
+    }
+
+    fun getStoredApiKeyForEdit(mode: TradingMode): String =
+        secureVault.getApiKeyFor(mode).orEmpty()
+
+    fun saveApiKeys(mode: TradingMode, apiKey: String, apiSecret: String) {
+        if (mode == TradingMode.DEMO) {
+            secureVault.saveDemoCredentials(apiKey, apiSecret)
+            _uiState.update {
+                it.copy(
+                    editingKeysForMode = null,
+                    demoApiKeyStatus = ApiKeyStatus.VERIFIED_ENCRYPTED,
+                    maskedDemoApiKey = secureVault.getMaskedDemoKey()
+                )
+            }
+        } else {
+            secureVault.saveBybitCredentials(apiKey, apiSecret)
+            _uiState.update {
+                it.copy(
+                    editingKeysForMode = null,
+                    apiKeyStatus = ApiKeyStatus.VERIFIED_ENCRYPTED,
+                    maskedApiKey = secureVault.getMaskedBybitKey()
+                )
+            }
+        }
+    }
+
+    fun deleteApiKeys(mode: TradingMode) {
+        if (mode == TradingMode.DEMO) {
+            secureVault.clearDemoCredentials()
+            _uiState.update {
+                it.copy(
+                    editingKeysForMode = null,
+                    deletingKeysForMode = null,
+                    demoApiKeyStatus = ApiKeyStatus.NOT_CONFIGURED,
+                    maskedDemoApiKey = null
+                )
+            }
+        } else {
+            secureVault.clearBybitCredentials()
+            _uiState.update {
+                it.copy(
+                    editingKeysForMode = null,
+                    deletingKeysForMode = null,
+                    apiKeyStatus = ApiKeyStatus.NOT_CONFIGURED,
+                    maskedApiKey = null
+                )
+            }
         }
     }
 
@@ -297,6 +362,7 @@ class SettingsViewModel(
 
     class Factory(
         private val secureVault: SecureVault,
+        private val tradingModeStore: TradingModeStore,
         private val riskSettingsStore: RiskSettingsStore,
         private val signalAlertStore: SignalAlertStore,
         private val signalNotificationManager: SignalNotificationManager,
@@ -309,6 +375,7 @@ class SettingsViewModel(
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return SettingsViewModel(
                 secureVault = secureVault,
+                tradingModeStore = tradingModeStore,
                 riskSettingsStore = riskSettingsStore,
                 signalAlertStore = signalAlertStore,
                 signalNotificationManager = signalNotificationManager,

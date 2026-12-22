@@ -6,13 +6,18 @@ import androidx.lifecycle.viewModelScope
 import com.cftx.terminal.data.local.BackupCodec
 import com.cftx.terminal.data.local.PositionEntity
 import com.cftx.terminal.data.local.TradeJournalDao
+import com.cftx.terminal.data.local.TradingMode
+import com.cftx.terminal.data.local.TradingModeStore
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class HistoryUiState(
+    val tradingMode: TradingMode = TradingMode.LIVE,
     val allClosedTrades: List<PositionEntity> = emptyList(),
     val filteredTrades: List<PositionEntity> = emptyList(),
     val summary: HistoryPerformanceSummary = HistoryAnalytics.computeSummary(emptyList()),
@@ -24,11 +29,15 @@ data class HistoryUiState(
     val exportIsError: Boolean = false
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class HistoryViewModel(
-    private val tradeJournalDao: TradeJournalDao
+    private val tradeJournalDao: TradeJournalDao,
+    private val tradingModeStore: TradingModeStore
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(HistoryUiState())
+    private val _uiState = MutableStateFlow(
+        HistoryUiState(tradingMode = tradingModeStore.currentMode())
+    )
     val uiState: StateFlow<HistoryUiState> = _uiState.asStateFlow()
 
     init {
@@ -37,11 +46,16 @@ class HistoryViewModel(
 
     private fun observeClosedTrades() {
         viewModelScope.launch {
-            tradeJournalDao.observeClosedPositions().collect { closed ->
-                _uiState.update { state ->
-                    recompute(state.copy(allClosedTrades = closed))
+            tradingModeStore.mode
+                .flatMapLatest { mode ->
+                    _uiState.update { it.copy(tradingMode = mode) }
+                    tradeJournalDao.observeClosedPositionsByMode(mode.storageValue)
                 }
-            }
+                .collect { closed ->
+                    _uiState.update { state ->
+                        recompute(state.copy(allClosedTrades = closed))
+                    }
+                }
         }
     }
 
@@ -104,11 +118,15 @@ class HistoryViewModel(
     }
 
     class Factory(
-        private val tradeJournalDao: TradeJournalDao
+        private val tradeJournalDao: TradeJournalDao,
+        private val tradingModeStore: TradingModeStore
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return HistoryViewModel(tradeJournalDao) as T
+            return HistoryViewModel(
+                tradeJournalDao = tradeJournalDao,
+                tradingModeStore = tradingModeStore
+            ) as T
         }
     }
 }

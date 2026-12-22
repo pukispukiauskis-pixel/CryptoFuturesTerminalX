@@ -11,6 +11,7 @@ import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.local.SignalAlertStore
 import com.cftx.terminal.data.local.SignalInboxStore
+import com.cftx.terminal.data.local.TradingModeStore
 import com.cftx.terminal.data.local.WatchlistStore
 import com.cftx.terminal.data.notifications.BackgroundScannerScheduler
 import com.cftx.terminal.data.notifications.SignalNotificationManager
@@ -21,6 +22,9 @@ import com.cftx.terminal.domain.engine.StrategyEngine
 class CftxApplication : Application() {
 
     lateinit var secureVault: SecureVault
+        private set
+
+    lateinit var tradingModeStore: TradingModeStore
         private set
 
     lateinit var riskSettingsStore: RiskSettingsStore
@@ -65,6 +69,7 @@ class CftxApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         secureVault = SecureVault(this)
+        tradingModeStore = TradingModeStore(this)
         riskSettingsStore = RiskSettingsStore(this)
         watchlistStore = WatchlistStore(this)
         signalAlertStore = SignalAlertStore(this)
@@ -77,8 +82,13 @@ class CftxApplication : Application() {
         database = CftxDatabase.getInstance(this)
         bybitApiClient = BybitApiClient()
         bybitPrivateApiClient = BybitPrivateApiClient(
-            credentialsProvider = SecureVaultCredentialsProvider(secureVault),
-            riskSettingsProvider = { riskSettingsStore.settings.value }
+            credentialsProvider = SecureVaultCredentialsProvider(
+                secureVault = secureVault,
+                tradingModeProvider = { tradingModeStore.currentMode() }
+            ),
+            riskSettingsProvider = { riskSettingsStore.settings.value },
+            tradingModeProvider = { tradingModeStore.currentMode() },
+            baseUrlProvider = { tradingModeStore.currentMode().baseUrl }
         )
         bybitMarketClient = BybitMarketClient()
         bybitPublicWebSocket = BybitPublicWebSocket(

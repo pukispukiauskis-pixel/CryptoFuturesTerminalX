@@ -22,6 +22,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
@@ -73,6 +76,7 @@ fun MainTerminalScreen(
     val marketStreamState by viewModel.marketStreamState.collectAsStateWithLifecycle()
     val signals24h by viewModel.signals24h.collectAsStateWithLifecycle()
     val signalSelectionRequest by viewModel.signalSelectionRequest.collectAsStateWithLifecycle()
+    val tradingMode by viewModel.tradingMode.collectAsStateWithLifecycle()
 
     val nowMs = System.currentTimeMillis()
     val hasActiveSignals = signals24h.any { it.isCurrentlyActive(nowMs) }
@@ -87,7 +91,9 @@ fun MainTerminalScreen(
                 hasNotificationDot = hasUpdateDot,
                 onNotificationClick = { viewModel.openNotificationsDialog() },
                 wsStatus = marketStreamState.status,
-                latencyMs = marketStreamState.latencyMs
+                latencyMs = marketStreamState.latencyMs,
+                tradingMode = tradingMode,
+                onToggleTradingMode = { viewModel.requestToggleTradingMode() }
             )
         },
         bottomBar = {
@@ -114,7 +120,8 @@ fun MainTerminalScreen(
                             tradeJournalDao = viewModel.tradeJournalDao,
                             riskSettingsStore = viewModel.riskSettingsStore,
                             watchlistStore = viewModel.watchlistStore,
-                            signalInboxStore = viewModel.signalInboxStore
+                            signalInboxStore = viewModel.signalInboxStore,
+                            tradingModeStore = viewModel.tradingModeStore
                         )
                     )
                     LaunchedEffect(signalSelectionRequest?.nonce) {
@@ -129,7 +136,8 @@ fun MainTerminalScreen(
                             bybitPublicWebSocket = viewModel.bybitPublicWebSocket,
                             bybitMarketClient = viewModel.bybitMarketClient,
                             bybitPrivateApiClient = viewModel.bybitPrivateApiClient,
-                            tradeJournalDao = viewModel.tradeJournalDao
+                            tradeJournalDao = viewModel.tradeJournalDao,
+                            tradingModeStore = viewModel.tradingModeStore
                         )
                     )
                     PositionsScreen(
@@ -140,7 +148,8 @@ fun MainTerminalScreen(
                 TerminalTab.HISTORY -> {
                     val historyViewModel: HistoryViewModel = viewModel(
                         factory = HistoryViewModel.Factory(
-                            tradeJournalDao = viewModel.tradeJournalDao
+                            tradeJournalDao = viewModel.tradeJournalDao,
+                            tradingModeStore = viewModel.tradingModeStore
                         )
                     )
                     HistoryScreen(viewModel = historyViewModel)
@@ -149,6 +158,7 @@ fun MainTerminalScreen(
                     val settingsViewModel: SettingsViewModel = viewModel(
                         factory = SettingsViewModel.Factory(
                             secureVault = viewModel.secureVault,
+                            tradingModeStore = viewModel.tradingModeStore,
                             riskSettingsStore = viewModel.riskSettingsStore,
                             signalAlertStore = viewModel.signalAlertStore,
                             signalNotificationManager = viewModel.signalNotificationManager,
@@ -174,6 +184,52 @@ fun MainTerminalScreen(
             onSave = viewModel::saveBybitApiKeys,
             onClear = viewModel::clearBybitApiKeys,
             onDismiss = viewModel::dismissApiKeysDialog
+        )
+    }
+
+    if (uiState.showConfirmLiveModeDialog) {
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissSwitchToLiveDialog() },
+            containerColor = CftxColors.Card,
+            titleContentColor = CftxColors.TextPrimary,
+            textContentColor = CftxColors.TextSecondary,
+            title = {
+                Text(
+                    text = "Perjungti į LIVE Mainnet?",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+            },
+            text = {
+                Text(
+                    text = "Visi nauji orderiai bus vykdomi tikrais pinigais Bybit Mainnet (api.bybit.com). Ar tikrai norite išeiti iš DEMO režimo?",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.confirmSwitchToLiveMode() },
+                    colors = ButtonDefaults.buttonColors(containerColor = CftxColors.LongGreen),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = "SWITCH TO LIVE",
+                        color = CftxColors.Background,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 12.sp
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissSwitchToLiveDialog() }) {
+                    Text(
+                        text = "STAY IN DEMO",
+                        color = CftxColors.LiqOrange,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
         )
     }
 

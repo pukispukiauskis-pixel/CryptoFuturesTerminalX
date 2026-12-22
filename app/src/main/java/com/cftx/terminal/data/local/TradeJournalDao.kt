@@ -22,11 +22,20 @@ interface TradeJournalDao {
     @Query("SELECT * FROM positions WHERE isOpen = 1 ORDER BY openedAtMs DESC")
     fun observeOpenPositions(): Flow<List<PositionEntity>>
 
+    @Query("SELECT * FROM positions WHERE isOpen = 1 AND tradingMode = :tradingMode ORDER BY openedAtMs DESC")
+    fun observeOpenPositionsByMode(tradingMode: String): Flow<List<PositionEntity>>
+
     @Query("SELECT * FROM positions WHERE isOpen = 0 ORDER BY closedAtMs DESC")
     fun observeClosedPositions(): Flow<List<PositionEntity>>
 
+    @Query("SELECT * FROM positions WHERE isOpen = 0 AND tradingMode = :tradingMode ORDER BY closedAtMs DESC")
+    fun observeClosedPositionsByMode(tradingMode: String): Flow<List<PositionEntity>>
+
     @Query("SELECT * FROM positions ORDER BY openedAtMs DESC")
     suspend fun getAllPositionsOnce(): List<PositionEntity>
+
+    @Query("SELECT * FROM positions WHERE tradingMode = :tradingMode ORDER BY openedAtMs DESC")
+    suspend fun getPositionsByModeOnce(tradingMode: String): List<PositionEntity>
 
     @Query("SELECT * FROM trade_journal ORDER BY updatedAtMs DESC")
     suspend fun getAllJournalsOnce(): List<TradeJournalEntity>

@@ -143,6 +143,7 @@ private fun CftxRootNav(
             val mainViewModel: MainTerminalViewModel = viewModel(
                 factory = MainTerminalViewModel.Factory(
                     secureVault = app.secureVault,
+                    tradingModeStore = app.tradingModeStore,
                     riskSettingsStore = app.riskSettingsStore,
                     watchlistStore = app.watchlistStore,
                     signalAlertStore = app.signalAlertStore,

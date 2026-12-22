@@ -16,6 +16,7 @@ import com.cftx.terminal.data.local.SignalAlertStore
 import com.cftx.terminal.data.local.SignalInboxLogic
 import com.cftx.terminal.data.local.SignalInboxStore
 import com.cftx.terminal.data.local.StrategyFilterMode
+import com.cftx.terminal.data.local.TradingModeStore
 import com.cftx.terminal.data.local.WatchlistStore
 import com.cftx.terminal.domain.engine.StrategyEngine
 import kotlinx.coroutines.async
@@ -119,9 +120,15 @@ class SignalScannerWorker(
         riskSettings: com.cftx.terminal.data.local.RiskSettings
     ): Set<String> {
         val secureVault = SecureVault(applicationContext)
+        val activeMode = TradingModeStore(applicationContext).currentMode()
         val privateApiClient = BybitPrivateApiClient(
-            credentialsProvider = SecureVaultCredentialsProvider(secureVault),
-            riskSettingsProvider = { riskSettings }
+            credentialsProvider = SecureVaultCredentialsProvider(
+                secureVault = secureVault,
+                tradingModeProvider = { activeMode }
+            ),
+            riskSettingsProvider = { riskSettings },
+            tradingModeProvider = { activeMode },
+            baseUrlProvider = { activeMode.baseUrl }
         )
         if (privateApiClient.hasCredentials()) {
             when (val openRes = privateApiClient.getOpenPositions()) {
@@ -138,7 +145,7 @@ class SignalScannerWorker(
         return runCatching {
             val localPositions = CftxDatabase.getInstance(applicationContext)
                 .tradeJournalDao()
-                .getAllPositionsOnce()
+                .getPositionsByModeOnce(activeMode.storageValue)
                 .filter { it.isOpen }
             SignalInboxLogic.extractOpenPositionSymbols(
                 localPositions.map { it.symbol to it.sizeBase }

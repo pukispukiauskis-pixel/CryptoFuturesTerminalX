@@ -3,6 +3,7 @@ package com.cftx.terminal.data.api
 import com.cftx.terminal.BuildConfig
 import com.cftx.terminal.data.local.RiskSettings
 import com.cftx.terminal.data.local.SecureVault
+import com.cftx.terminal.data.local.TradingMode
 import com.cftx.terminal.domain.engine.IsolatedFuturesInput
 import com.cftx.terminal.domain.engine.RiskCalculations
 import com.cftx.terminal.domain.engine.TradeDirection
@@ -28,13 +29,38 @@ fun interface CredentialsProvider {
 }
 
 class SecureVaultCredentialsProvider(
-    private val secureVault: SecureVault
+    private val secureVault: SecureVault,
+    private val tradingModeProvider: () -> TradingMode = { TradingMode.LIVE }
 ) : CredentialsProvider {
     override fun getCredentials(): BybitCredentials? {
-        val key = secureVault.getBybitApiKey()?.trim()
-        val secret = secureVault.getBybitApiSecret()?.trim()
+        val mode = tradingModeProvider()
+        val key = secureVault.getApiKeyFor(mode)?.trim()
+        val secret = secureVault.getApiSecretFor(mode)?.trim()
         if (key.isNullOrEmpty() || secret.isNullOrEmpty()) return null
         return BybitCredentials(apiKey = key, apiSecret = secret)
+    }
+}
+
+data class ResolvedBybitEnvironment(
+    val mode: TradingMode,
+    val baseUrl: String,
+    val credentials: BybitCredentials?
+)
+
+/**
+ * Pure environment resolver selecting the exact endpoint URL and API key pair for LIVE vs DEMO.
+ */
+object BybitEnvironmentRouter {
+    fun resolve(
+        mode: TradingMode,
+        liveCredentials: BybitCredentials?,
+        demoCredentials: BybitCredentials?
+    ): ResolvedBybitEnvironment {
+        return ResolvedBybitEnvironment(
+            mode = mode,
+            baseUrl = mode.baseUrl,
+            credentials = if (mode == TradingMode.DEMO) demoCredentials else liveCredentials
+        )
     }
 }
 
@@ -137,8 +163,23 @@ class BybitPrivateApiClient(
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
-        .build()
+        .build(),
+    private val tradingModeProvider: () -> TradingMode = { TradingMode.LIVE },
+    private val baseUrlProvider: (() -> String)? = null
 ) {
+    fun currentTradingMode(): TradingMode = tradingModeProvider()
+
+    fun resolveBaseUrl(): String = baseUrlProvider?.invoke() ?: baseUrl
+
+    fun missingKeysResult(): BybitApiResult.MissingApiKeys {
+        val label = if (currentTradingMode() == TradingMode.DEMO) {
+            "Connect Bybit Demo API keys in Settings"
+        } else {
+            "Connect Bybit API keys in Settings"
+        }
+        return BybitApiResult.MissingApiKeys(label)
+    }
+
     fun hasCredentials(): Boolean = credentialsProvider.getCredentials() != null
 
     /**
@@ -146,7 +187,7 @@ class BybitPrivateApiClient(
      */
     suspend fun getWalletBalance(): BybitApiResult<WalletBalanceSnapshot> = withContext(Dispatchers.IO) {
         val creds = credentialsProvider.getCredentials()
-            ?: return@withContext BybitApiResult.MissingApiKeys()
+            ?: return@withContext missingKeysResult()
 
         val query = "accountType=UNIFIED"
         val response = executeSignedGet("/v5/account/wallet-balance", query, creds)
@@ -163,7 +204,7 @@ class BybitPrivateApiClient(
      */
     suspend fun getOpenPositions(): BybitApiResult<List<BybitOpenPosition>> = withContext(Dispatchers.IO) {
         val creds = credentialsProvider.getCredentials()
-            ?: return@withContext BybitApiResult.MissingApiKeys()
+            ?: return@withContext missingKeysResult()
 
         val query = "category=linear&settleCoin=USDT"
         val response = executeSignedGet("/v5/position/list", query, creds)
@@ -183,7 +224,7 @@ class BybitPrivateApiClient(
         limit: Int = 5
     ): BybitApiResult<List<BybitClosedPnlRecord>> = withContext(Dispatchers.IO) {
         val creds = credentialsProvider.getCredentials()
-            ?: return@withContext BybitApiResult.MissingApiKeys()
+            ?: return@withContext missingKeysResult()
 
         val cleanSymbol = symbol.trim().uppercase(Locale.US)
         val clampedLimit = limit.coerceIn(1, 50)
@@ -209,7 +250,7 @@ class BybitPrivateApiClient(
         leverage: Int
     ): BybitApiResult<Unit> = withContext(Dispatchers.IO) {
         val creds = credentialsProvider.getCredentials()
-            ?: return@withContext BybitApiResult.MissingApiKeys()
+            ?: return@withContext missingKeysResult()
 
         val levStr = leverage.coerceIn(1, 50).toString()
 
@@ -283,7 +324,7 @@ class BybitPrivateApiClient(
         riskPercent: Double
     ): BybitApiResult<String> = withContext(Dispatchers.IO) {
         val creds = credentialsProvider.getCredentials()
-            ?: return@withContext BybitApiResult.MissingApiKeys()
+            ?: return@withContext missingKeysResult()
 
         val safetyError = validateOrderSafety(
             direction = direction,
@@ -355,7 +396,7 @@ class BybitPrivateApiClient(
         qtyBase: Double
     ): BybitApiResult<String> = withContext(Dispatchers.IO) {
         val creds = credentialsProvider.getCredentials()
-            ?: return@withContext BybitApiResult.MissingApiKeys()
+            ?: return@withContext missingKeysResult()
 
         if (qtyBase <= 0.0) {
             return@withContext BybitApiResult.ApiError(message = "Close quantity must be positive.")
@@ -403,7 +444,7 @@ class BybitPrivateApiClient(
         direction: String? = null
     ): BybitApiResult<Unit> = withContext(Dispatchers.IO) {
         val creds = credentialsProvider.getCredentials()
-            ?: return@withContext BybitApiResult.MissingApiKeys()
+            ?: return@withContext missingKeysResult()
 
         if (stopLossPrice == null && takeProfitPrice == null) {
             return@withContext BybitApiResult.ApiError(message = "Specify Stop-Loss or Take-Profit price.")
@@ -500,7 +541,8 @@ class BybitPrivateApiClient(
             queryString = queryString
         )
 
-        val url = if (queryString.isNotBlank()) "$baseUrl$path?$queryString" else "$baseUrl$path"
+        val activeBaseUrl = resolveBaseUrl()
+        val url = if (queryString.isNotBlank()) "$activeBaseUrl$path?$queryString" else "$activeBaseUrl$path"
         val request = Request.Builder()
             .url(url)
             .get()
@@ -527,8 +569,9 @@ class BybitPrivateApiClient(
             jsonBody = jsonBody
         )
 
+        val activeBaseUrl = resolveBaseUrl()
         val request = Request.Builder()
-            .url("$baseUrl$path")
+            .url("$activeBaseUrl$path")
             .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
             .header("X-BAPI-API-KEY", creds.apiKey)
             .header("X-BAPI-TIMESTAMP", timestamp)

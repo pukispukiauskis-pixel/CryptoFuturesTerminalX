@@ -17,6 +17,8 @@ import com.cftx.terminal.data.local.SignalAlertStore
 import com.cftx.terminal.data.local.SignalHistoryRecord
 import com.cftx.terminal.data.local.SignalInboxStore
 import com.cftx.terminal.data.local.TradeJournalDao
+import com.cftx.terminal.data.local.TradingMode
+import com.cftx.terminal.data.local.TradingModeStore
 import com.cftx.terminal.data.local.WatchlistStore
 import com.cftx.terminal.data.notifications.SignalNotificationManager
 import com.cftx.terminal.data.update.ApkInstaller
@@ -45,11 +47,13 @@ data class MainTerminalUiState(
     val biometricEnabled: Boolean = true,
     val showApiKeysDialog: Boolean = false,
     val showNotificationsDialog: Boolean = false,
+    val showConfirmLiveModeDialog: Boolean = false,
     val installFeedback: String? = null
 )
 
 class MainTerminalViewModel(
     val secureVault: SecureVault,
+    val tradingModeStore: TradingModeStore,
     val riskSettingsStore: RiskSettingsStore,
     val watchlistStore: WatchlistStore,
     val signalAlertStore: SignalAlertStore,
@@ -84,6 +88,7 @@ class MainTerminalViewModel(
     val updateState: StateFlow<UpdateState> = updateChecker.state
     val marketStreamState: StateFlow<MarketStreamState> = bybitPublicWebSocket.streamState
     val signals24h: StateFlow<List<SignalHistoryRecord>> = signalInboxStore.signals24h
+    val tradingMode: StateFlow<TradingMode> = tradingModeStore.mode
 
     private var selectionNonceCounter = 0
     private val _signalSelectionRequest = MutableStateFlow<SignalSelectionRequest?>(null)
@@ -104,9 +109,34 @@ class MainTerminalViewModel(
     private fun syncPositionsOnStartup() {
         viewModelScope.launch {
             if (bybitPrivateApiClient.hasCredentials()) {
-                startupPositionSyncEngine.syncWithExchange()
+                startupPositionSyncEngine.syncWithExchange(
+                    tradingMode = tradingModeStore.currentMode()
+                )
             }
         }
+    }
+
+    fun requestToggleTradingMode() {
+        val current = tradingModeStore.currentMode()
+        if (current == TradingMode.LIVE) {
+            applyTradingMode(TradingMode.DEMO)
+        } else {
+            _uiState.update { it.copy(showConfirmLiveModeDialog = true) }
+        }
+    }
+
+    fun confirmSwitchToLiveMode() {
+        _uiState.update { it.copy(showConfirmLiveModeDialog = false) }
+        applyTradingMode(TradingMode.LIVE)
+    }
+
+    fun dismissSwitchToLiveDialog() {
+        _uiState.update { it.copy(showConfirmLiveModeDialog = false) }
+    }
+
+    private fun applyTradingMode(mode: TradingMode) {
+        tradingModeStore.setMode(mode)
+        syncPositionsOnStartup()
     }
 
     fun selectTab(tab: TerminalTab) {
@@ -256,6 +286,7 @@ class MainTerminalViewModel(
 
     class Factory(
         private val secureVault: SecureVault,
+        private val tradingModeStore: TradingModeStore,
         private val riskSettingsStore: RiskSettingsStore,
         private val watchlistStore: WatchlistStore,
         private val signalAlertStore: SignalAlertStore,
@@ -274,6 +305,7 @@ class MainTerminalViewModel(
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return MainTerminalViewModel(
                 secureVault = secureVault,
+                tradingModeStore = tradingModeStore,
                 riskSettingsStore = riskSettingsStore,
                 watchlistStore = watchlistStore,
                 signalAlertStore = signalAlertStore,

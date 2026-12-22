@@ -42,7 +42,49 @@ class SecureVault(context: Context) {
     }
 
     fun getMaskedBybitKey(): String? {
-        val key = getBybitApiKey() ?: return null
+        return maskKey(getBybitApiKey())
+    }
+
+    fun saveDemoCredentials(apiKey: String, apiSecret: String) {
+        prefs.edit()
+            .putString(KEY_BYBIT_DEMO_API_KEY, encrypt(apiKey.trim()))
+            .putString(KEY_BYBIT_DEMO_API_SECRET, encrypt(apiSecret.trim()))
+            .apply()
+    }
+
+    fun clearDemoCredentials() {
+        prefs.edit()
+            .remove(KEY_BYBIT_DEMO_API_KEY)
+            .remove(KEY_BYBIT_DEMO_API_SECRET)
+            .apply()
+    }
+
+    fun getDemoApiKey(): String? = prefs.getString(KEY_BYBIT_DEMO_API_KEY, null)?.let { decrypt(it) }
+
+    fun getDemoApiSecret(): String? = prefs.getString(KEY_BYBIT_DEMO_API_SECRET, null)?.let { decrypt(it) }
+
+    fun hasDemoCredentials(): Boolean {
+        return !getDemoApiKey().isNullOrBlank() && !getDemoApiSecret().isNullOrBlank()
+    }
+
+    fun getMaskedDemoKey(): String? {
+        return maskKey(getDemoApiKey())
+    }
+
+    fun getApiKeyFor(mode: TradingMode): String? =
+        if (mode == TradingMode.DEMO) getDemoApiKey() else getBybitApiKey()
+
+    fun getApiSecretFor(mode: TradingMode): String? =
+        if (mode == TradingMode.DEMO) getDemoApiSecret() else getBybitApiSecret()
+
+    fun hasCredentialsFor(mode: TradingMode): Boolean =
+        if (mode == TradingMode.DEMO) hasDemoCredentials() else hasBybitCredentials()
+
+    fun getMaskedKeyFor(mode: TradingMode): String? =
+        if (mode == TradingMode.DEMO) getMaskedDemoKey() else getMaskedBybitKey()
+
+    private fun maskKey(key: String?): String? {
+        if (key == null) return null
         if (key.length <= 8) return "••••••••"
         return "${key.take(4)}••••${key.takeLast(4)}"
     }
@@ -114,6 +156,8 @@ class SecureVault(context: Context) {
 
         private const val KEY_BYBIT_API_KEY = "enc_bybit_api_key"
         private const val KEY_BYBIT_API_SECRET = "enc_bybit_api_secret"
+        private const val KEY_BYBIT_DEMO_API_KEY = "enc_bybit_demo_api_key"
+        private const val KEY_BYBIT_DEMO_API_SECRET = "enc_bybit_demo_api_secret"
         private const val KEY_OPERATOR_EMAIL = "operator_email"
         private const val KEY_BIOMETRIC_ENABLED = "biometric_enabled"
         private const val KEY_SESSION_ACTIVE = "session_active"
