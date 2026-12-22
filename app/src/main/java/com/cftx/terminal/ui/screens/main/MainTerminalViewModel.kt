@@ -11,6 +11,8 @@ import com.cftx.terminal.data.api.MarketStreamState
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.local.SignalAlertStore
+import com.cftx.terminal.data.local.SignalHistoryRecord
+import com.cftx.terminal.data.local.SignalInboxStore
 import com.cftx.terminal.data.local.TradeJournalDao
 import com.cftx.terminal.data.local.WatchlistStore
 import com.cftx.terminal.data.notifications.SignalNotificationManager
@@ -28,6 +30,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+data class SignalSelectionRequest(
+    val nonce: Int,
+    val signalId: String? = null,
+    val symbol: String? = null
+)
+
 data class MainTerminalUiState(
     val selectedTab: TerminalTab = TerminalTab.SIGNALS,
     val session: TerminalSessionState = TerminalSessionState(),
@@ -42,6 +50,7 @@ class MainTerminalViewModel(
     val riskSettingsStore: RiskSettingsStore,
     val watchlistStore: WatchlistStore,
     val signalAlertStore: SignalAlertStore,
+    val signalInboxStore: SignalInboxStore,
     val signalNotificationManager: SignalNotificationManager,
     val bybitApiClient: BybitApiClient,
     val bybitPrivateApiClient: BybitPrivateApiClient,
@@ -71,6 +80,11 @@ class MainTerminalViewModel(
 
     val updateState: StateFlow<UpdateState> = updateChecker.state
     val marketStreamState: StateFlow<MarketStreamState> = bybitPublicWebSocket.streamState
+    val signals24h: StateFlow<List<SignalHistoryRecord>> = signalInboxStore.signals24h
+
+    private var selectionNonceCounter = 0
+    private val _signalSelectionRequest = MutableStateFlow<SignalSelectionRequest?>(null)
+    val signalSelectionRequest: StateFlow<SignalSelectionRequest?> = _signalSelectionRequest.asStateFlow()
 
     init {
         bybitPublicWebSocket.connect()
@@ -91,11 +105,39 @@ class MainTerminalViewModel(
     }
 
     fun openNotificationsDialog() {
+        signalInboxStore.refresh()
         _uiState.update { it.copy(showNotificationsDialog = true) }
     }
 
     fun dismissNotificationsDialog() {
         _uiState.update { it.copy(showNotificationsDialog = false) }
+    }
+
+    fun openSignalFromNotification(symbol: String?) {
+        signalInboxStore.refresh()
+        _uiState.update { it.copy(selectedTab = TerminalTab.SIGNALS) }
+        if (!symbol.isNullOrBlank()) {
+            selectionNonceCounter++
+            _signalSelectionRequest.value = SignalSelectionRequest(
+                nonce = selectionNonceCounter,
+                symbol = symbol
+            )
+        }
+    }
+
+    fun openActiveSignalFromHistory(signalId: String) {
+        signalInboxStore.refresh()
+        _uiState.update {
+            it.copy(
+                showNotificationsDialog = false,
+                selectedTab = TerminalTab.SIGNALS
+            )
+        }
+        selectionNonceCounter++
+        _signalSelectionRequest.value = SignalSelectionRequest(
+            nonce = selectionNonceCounter,
+            signalId = signalId
+        )
     }
 
     fun getStoredApiKeyForEdit(): String = secureVault.getBybitApiKey().orEmpty()
@@ -197,6 +239,7 @@ class MainTerminalViewModel(
         private val riskSettingsStore: RiskSettingsStore,
         private val watchlistStore: WatchlistStore,
         private val signalAlertStore: SignalAlertStore,
+        private val signalInboxStore: SignalInboxStore,
         private val signalNotificationManager: SignalNotificationManager,
         private val bybitApiClient: BybitApiClient,
         private val bybitPrivateApiClient: BybitPrivateApiClient,
@@ -214,6 +257,7 @@ class MainTerminalViewModel(
                 riskSettingsStore = riskSettingsStore,
                 watchlistStore = watchlistStore,
                 signalAlertStore = signalAlertStore,
+                signalInboxStore = signalInboxStore,
                 signalNotificationManager = signalNotificationManager,
                 bybitApiClient = bybitApiClient,
                 bybitPrivateApiClient = bybitPrivateApiClient,

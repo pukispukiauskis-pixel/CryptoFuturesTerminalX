@@ -202,6 +202,15 @@ fun SignalsScreen(
             onSelectMode = viewModel::selectStrategyMode
         )
 
+        // Multi-Signal Horizontal Selector Bar (auto-hides when empty, auto-removes expired)
+        if (uiState.activeSignals.isNotEmpty()) {
+            ActiveSignalsSelectorBar(
+                activeSignals = uiState.activeSignals,
+                selectedSignalId = uiState.activeSignal?.id,
+                onSelectSignal = viewModel::selectActiveSignalById
+            )
+        }
+
         // 3. Either Active Strategy/Manual Signal Card OR Live Mainnet Scanning Telemetry Card
         val activeSignal = uiState.activeSignal
         val calculation = uiState.calculation
@@ -341,6 +350,103 @@ private fun FilterModeToggleRow(
                     fontSize = 9.5.sp,
                     fontWeight = FontWeight.Medium
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActiveSignalsSelectorBar(
+    activeSignals: List<SniperSignal>,
+    selectedSignalId: String?,
+    onSelectSignal: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(CftxColors.LongGreen)
+                )
+                Text(
+                    text = "ACTIVE SIGNALS (${activeSignals.size})",
+                    color = CftxColors.TextSecondary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.7.sp
+                )
+            }
+            Text(
+                text = "Tap chip to switch",
+                color = CftxColors.TextMuted,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            activeSignals.forEach { sig ->
+                val isSelected = sig.id == selectedSignalId
+                val isLong = sig.direction == TradeDirection.LONG
+                val dirColor = if (isLong) CftxColors.LongGreen else CftxColors.ShortRed
+                val mm = sig.expiresInSeconds / 60
+                val ss = sig.expiresInSeconds % 60
+                val timerText = "%02d:%02d".format(mm, ss)
+
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (isSelected) dirColor.copy(alpha = 0.22f)
+                            else CftxColors.Card
+                        )
+                        .border(
+                            width = if (isSelected) 1.4.dp else 1.dp,
+                            color = if (isSelected) dirColor else CftxColors.Border,
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        .clickable { onSelectSignal(sig.id) }
+                        .padding(horizontal = 11.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = sig.baseAsset,
+                        color = CftxColors.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    Text(
+                        text = sig.direction.name,
+                        color = dirColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.4.sp
+                    )
+                    Text(
+                        text = timerText,
+                        color = if (isSelected) CftxColors.TextPrimary.copy(alpha = 0.85f) else CftxColors.TextMuted,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
     }

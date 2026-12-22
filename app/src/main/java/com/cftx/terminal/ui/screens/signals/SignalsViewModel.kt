@@ -14,9 +14,13 @@ import com.cftx.terminal.data.api.LiveTicker
 import com.cftx.terminal.data.api.WsConnectionStatus
 import com.cftx.terminal.data.local.PositionEntity
 import com.cftx.terminal.data.local.RiskSettingsStore
+import com.cftx.terminal.data.local.SignalHistoryRecord
+import com.cftx.terminal.data.local.SignalInboxLogic
+import com.cftx.terminal.data.local.SignalInboxStore
 import com.cftx.terminal.data.local.StrategyFilterMode
 import com.cftx.terminal.data.local.TradeJournalDao
 import com.cftx.terminal.data.local.WatchlistStore
+import com.cftx.terminal.ui.screens.main.SignalSelectionRequest
 import com.cftx.terminal.domain.engine.IsolatedFuturesCalculation
 import com.cftx.terminal.domain.engine.IsolatedFuturesInput
 import com.cftx.terminal.domain.engine.ManualSlBasis
@@ -62,6 +66,7 @@ data class SniperSignal(
     val tp2Price: Double,
     val tp3Price: Double,
     val expiresInSeconds: Int,
+    val expiresAtMs: Long = 0L,
     val maintenanceMarginRate: Double = RiskCalculations.BYBIT_TIER1_MMR,
     val isManual: Boolean = false
 )
@@ -82,6 +87,7 @@ data class SignalsUiState(
     val lastScanError: String? = null,
     val lastScanTimestampMs: Long? = null,
     val scanResults: List<PairScanResult> = emptyList(),
+    val activeSignals: List<SniperSignal> = emptyList(),
     val activeSignal: SniperSignal? = null,
     val activeSignalCount: Int = 0,
     val remainingSeconds: Int = 0,
@@ -104,13 +110,14 @@ class SignalsViewModel(
     private val strategyEngine: StrategyEngine,
     private val tradeJournalDao: TradeJournalDao,
     private val riskSettingsStore: RiskSettingsStore,
-    private val watchlistStore: WatchlistStore
+    private val watchlistStore: WatchlistStore,
+    private val signalInboxStore: SignalInboxStore
 ) : ViewModel() {
 
     private val riskPresets = listOf(0.5, 1.0, 1.5, 2.0)
 
-    private val detectedSignals = mutableListOf<SniperSignal>()
-    private val rejectedSignalIds = mutableSetOf<String>()
+    private val rejectedSignalKeys = mutableSetOf<String>()
+    private var lastHandledSelectionNonce: Int = 0
 
     private val _uiState = MutableStateFlow(
         SignalsUiState(
@@ -126,12 +133,119 @@ class SignalsViewModel(
     init {
         bybitPublicWebSocket.updateSymbols(watchlistStore.currentSymbols())
         bybitPublicWebSocket.connect()
+        observeSignalInbox()
         observeWatchlist()
         observeLiveMarketStream()
         observeRiskDefaults()
         refreshWalletBalance()
         startExpiryTicker()
         startPeriodicScanner()
+    }
+
+    private fun observeSignalInbox() {
+        viewModelScope.launch {
+            signalInboxStore.signals24h.collect { records ->
+                val nowMs = System.currentTimeMillis()
+                val activeList = SignalInboxLogic.activeSignals(records, nowMs)
+                    .map { it.toSniperSignal(nowMs) }
+
+                _uiState.update { state ->
+                    val current = state.activeSignal
+                    val nextActive = when {
+                        current?.isManual == true -> current
+                        current != null -> activeList.firstOrNull { it.id == current.id }
+                            ?: activeList.firstOrNull()
+                        else -> activeList.firstOrNull()
+                    }
+                    val calc = nextActive?.let {
+                        compute(
+                            balance = state.balance,
+                            signal = it,
+                            leverage = state.leverage,
+                            riskPercent = state.riskPercent,
+                            sizingMode = state.sizingMode,
+                            fixedMarginUsdt = state.fixedMarginUsdt
+                        )
+                    }
+                    val remaining = if (nextActive != null && !nextActive.isManual) {
+                        ((nextActive.expiresAtMs - nowMs) / 1000L).toInt().coerceAtLeast(0)
+                    } else {
+                        0
+                    }
+                    state.copy(
+                        activeSignals = activeList,
+                        activeSignal = nextActive,
+                        activeSignalCount = activeList.size,
+                        remainingSeconds = remaining,
+                        calculation = calc
+                    )
+                }
+            }
+        }
+    }
+
+    fun handleSelectionRequest(request: SignalSelectionRequest) {
+        if (request.nonce <= lastHandledSelectionNonce) return
+        lastHandledSelectionNonce = request.nonce
+        when {
+            !request.signalId.isNullOrBlank() -> selectActiveSignalById(request.signalId)
+            !request.symbol.isNullOrBlank() -> selectActiveSignalBySymbol(request.symbol)
+        }
+    }
+
+    fun selectActiveSignalById(signalId: String) {
+        val nowMs = System.currentTimeMillis()
+        val records = signalInboxStore.refresh(nowMs)
+        val activeList = SignalInboxLogic.activeSignals(records, nowMs)
+            .map { it.toSniperSignal(nowMs) }
+        val target = activeList.firstOrNull { it.id == signalId } ?: return
+        applySelectedActiveSignal(target, activeList, nowMs)
+    }
+
+    fun selectActiveSignalBySymbol(symbol: String) {
+        val nowMs = System.currentTimeMillis()
+        val records = signalInboxStore.refresh(nowMs)
+        val activeList = SignalInboxLogic.activeSignals(records, nowMs)
+            .map { it.toSniperSignal(nowMs) }
+        val target = activeList.firstOrNull { it.symbol.equals(symbol, ignoreCase = true) }
+        if (target != null) {
+            applySelectedActiveSignal(target, activeList, nowMs)
+        } else {
+            _uiState.update { state ->
+                state.copy(
+                    activeSignals = activeList,
+                    activeSignalCount = activeList.size,
+                    actionBanner = "${symbol.uppercase()} alert has expired. Select another active signal or tap a coin for Manual Trade.",
+                    actionBannerIsError = false
+                )
+            }
+        }
+    }
+
+    private fun applySelectedActiveSignal(
+        target: SniperSignal,
+        activeList: List<SniperSignal>,
+        nowMs: Long
+    ) {
+        val remSec = ((target.expiresAtMs - nowMs) / 1000L).toInt().coerceAtLeast(0)
+        _uiState.update { state ->
+            val calc = compute(
+                balance = state.balance,
+                signal = target,
+                leverage = state.leverage,
+                riskPercent = state.riskPercent,
+                sizingMode = state.sizingMode,
+                fixedMarginUsdt = state.fixedMarginUsdt
+            )
+            state.copy(
+                activeSignals = activeList,
+                activeSignal = target,
+                activeSignalCount = activeList.size,
+                remainingSeconds = remSec,
+                calculation = calc,
+                actionBanner = null
+            )
+        }
     }
 
     private fun observeWatchlist() {
@@ -283,12 +397,16 @@ class SignalsViewModel(
     }
 
     fun closeManualTrade() {
-        val nextAuto = detectedSignals.firstOrNull()
+        val nowMs = System.currentTimeMillis()
+        val activeList = SignalInboxLogic.activeSignals(signalInboxStore.refresh(nowMs), nowMs)
+            .map { it.toSniperSignal(nowMs) }
+        val nextAuto = activeList.firstOrNull()
         _uiState.update { state ->
             val calc = nextAuto?.let { compute(state.balance, it, state.leverage, state.riskPercent) }
             state.copy(
+                activeSignals = activeList,
                 activeSignal = nextAuto,
-                activeSignalCount = detectedSignals.size,
+                activeSignalCount = activeList.size,
                 remainingSeconds = nextAuto?.expiresInSeconds ?: 0,
                 calculation = calc,
                 actionBanner = null
@@ -441,7 +559,7 @@ class SignalsViewModel(
                     )
                 }
                 if (modeChanged) {
-                    rejectedSignalIds.clear()
+                    rejectedSignalKeys.clear()
                     scanMarket(manual = false)
                 }
             }
@@ -524,12 +642,31 @@ class SignalsViewModel(
         viewModelScope.launch {
             while (isActive) {
                 delay(1_000L)
-                _uiState.update { state ->
-                    val sig = state.activeSignal
-                    if (sig != null && !sig.isManual && state.remainingSeconds > 0) {
-                        state.copy(remainingSeconds = state.remainingSeconds - 1)
-                    } else {
-                        state
+                val nowMs = System.currentTimeMillis()
+                val currentActiveList = _uiState.value.activeSignals
+                val anyExpired = currentActiveList.any { !it.isManual && it.expiresAtMs > 0L && nowMs >= it.expiresAtMs }
+                if (anyExpired) {
+                    signalInboxStore.refresh(nowMs)
+                } else if (currentActiveList.isNotEmpty()) {
+                    _uiState.update { state ->
+                        val refreshedChips = state.activeSignals.map { sig ->
+                            if (!sig.isManual && sig.expiresAtMs > 0L) {
+                                val rem = ((sig.expiresAtMs - nowMs) / 1000L).toInt().coerceAtLeast(0)
+                                sig.copy(expiresInSeconds = rem)
+                            } else {
+                                sig
+                            }
+                        }
+                        val sig = state.activeSignal
+                        val nextRem = if (sig != null && !sig.isManual && sig.expiresAtMs > 0L) {
+                            ((sig.expiresAtMs - nowMs) / 1000L).toInt().coerceAtLeast(0)
+                        } else {
+                            state.remainingSeconds
+                        }
+                        state.copy(
+                            activeSignals = refreshedChips,
+                            remainingSeconds = nextRem
+                        )
                     }
                 }
             }
@@ -547,7 +684,7 @@ class SignalsViewModel(
     }
 
     fun rescanNow() {
-        rejectedSignalIds.clear()
+        rejectedSignalKeys.clear()
         refreshWalletBalance()
         viewModelScope.launch {
             scanMarket(manual = true)
@@ -617,16 +754,27 @@ class SignalsViewModel(
             }.awaitAll().filterNotNull()
         }
 
-        detectedSignals.clear()
-        results.mapNotNull { it.signal }
-            .map { it.toSniperSignal() }
-            .filterNot { rejectedSignalIds.contains(it.id) }
-            .forEach { detectedSignals.add(it) }
+        val foundSignals = results.mapNotNull { it.signal }
+            .filterNot { sig -> rejectedSignalKeys.contains("${sig.symbol}_${sig.direction.name}") }
+
+        val scanDoneMs = System.currentTimeMillis()
+        if (foundSignals.isNotEmpty()) {
+            signalInboxStore.upsertSignals(foundSignals, scanDoneMs)
+        }
+        val latestRecords = signalInboxStore.refresh(scanDoneMs)
+        val activeList = SignalInboxLogic.activeSignals(latestRecords, scanDoneMs)
+            .map { it.toSniperSignal(scanDoneMs) }
 
         _uiState.update { state ->
             // Do not overwrite an open Manual Trade card during background periodic refresh
             val preserveManual = state.activeSignal?.isManual == true && !manual
-            val nextActive = if (preserveManual) state.activeSignal else detectedSignals.firstOrNull()
+            val currentAuto = state.activeSignal?.takeIf { !it.isManual }
+            val nextActive = when {
+                preserveManual -> state.activeSignal
+                currentAuto != null -> activeList.firstOrNull { it.id == currentAuto.id }
+                    ?: activeList.firstOrNull()
+                else -> activeList.firstOrNull()
+            }
             val calc = nextActive?.let {
                 compute(
                     balance = state.balance,
@@ -639,11 +787,12 @@ class SignalsViewModel(
             }
             state.copy(
                 isScanning = false,
-                lastScanTimestampMs = System.currentTimeMillis(),
+                lastScanTimestampMs = scanDoneMs,
                 lastScanError = if (results.isEmpty() && errors.isNotEmpty()) errors.first() else null,
                 scanResults = results,
+                activeSignals = activeList,
                 activeSignal = nextActive,
-                activeSignalCount = detectedSignals.size,
+                activeSignalCount = activeList.size,
                 remainingSeconds = if (preserveManual) 0 else (nextActive?.expiresInSeconds ?: 0),
                 calculation = calc
             )
@@ -664,12 +813,17 @@ class SignalsViewModel(
         }
     }
 
-    private fun StrategySignal.toSniperSignal(): SniperSignal {
+    private fun SignalHistoryRecord.toSniperSignal(nowMs: Long): SniperSignal {
+        val dir = if (direction.equals("SHORT", ignoreCase = true)) {
+            TradeDirection.SHORT
+        } else {
+            TradeDirection.LONG
+        }
         return SniperSignal(
-            id = "${symbol}_${direction.name}_${entryPrice.toLong()}",
+            id = id,
             symbol = symbol,
             baseAsset = baseAsset,
-            direction = direction,
+            direction = dir,
             strategyName = strategyName,
             entryPrice = entryPrice,
             stopLossPrice = stopLossPrice,
@@ -677,7 +831,8 @@ class SignalsViewModel(
             tp1Price = tp1Price,
             tp2Price = tp2Price,
             tp3Price = tp3Price,
-            expiresInSeconds = SIGNAL_TTL_SECONDS,
+            expiresInSeconds = remainingSeconds(nowMs),
+            expiresAtMs = expiresAtMs,
             isManual = false
         )
     }
@@ -759,17 +914,21 @@ class SignalsViewModel(
             closeManualTrade()
             return
         }
-        rejectedSignalIds.add(current.id)
-        detectedSignals.removeAll { it.id == current.id }
+        val nowMs = System.currentTimeMillis()
+        rejectedSignalKeys.add("${current.symbol}_${current.direction.name}")
+        signalInboxStore.markRejected(current.id, nowMs)
 
-        val nextSignal = detectedSignals.firstOrNull()
+        val activeList = SignalInboxLogic.activeSignals(signalInboxStore.refresh(nowMs), nowMs)
+            .map { it.toSniperSignal(nowMs) }
+        val nextSignal = activeList.firstOrNull()
         _uiState.update { state ->
             val calc = nextSignal?.let {
                 compute(state.balance, it, state.leverage, state.riskPercent)
             }
             state.copy(
+                activeSignals = activeList,
                 activeSignal = nextSignal,
-                activeSignalCount = detectedSignals.size,
+                activeSignalCount = activeList.size,
                 remainingSeconds = nextSignal?.expiresInSeconds ?: 0,
                 calculation = calc,
                 actionBanner = if (nextSignal != null) {
@@ -855,6 +1014,9 @@ class SignalsViewModel(
                         openedAtMs = now
                     )
                     tradeJournalDao.upsertPosition(posEntity)
+                    if (!signal.isManual) {
+                        signalInboxStore.markExecuted(signal.symbol, signal.direction.name, now)
+                    }
                     _uiState.update {
                         it.copy(
                             actionBanner = "Order Executed: ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated) • ID ${result.data.take(10)}",
@@ -1018,7 +1180,8 @@ class SignalsViewModel(
         private val strategyEngine: StrategyEngine,
         private val tradeJournalDao: TradeJournalDao,
         private val riskSettingsStore: RiskSettingsStore,
-        private val watchlistStore: WatchlistStore
+        private val watchlistStore: WatchlistStore,
+        private val signalInboxStore: SignalInboxStore
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1029,13 +1192,13 @@ class SignalsViewModel(
                 strategyEngine = strategyEngine,
                 tradeJournalDao = tradeJournalDao,
                 riskSettingsStore = riskSettingsStore,
-                watchlistStore = watchlistStore
+                watchlistStore = watchlistStore,
+                signalInboxStore = signalInboxStore
             ) as T
         }
     }
 
     companion object {
         private const val AUTO_RESCAN_INTERVAL_MS = 60_000L
-        private const val SIGNAL_TTL_SECONDS = 15 * 60
     }
 }

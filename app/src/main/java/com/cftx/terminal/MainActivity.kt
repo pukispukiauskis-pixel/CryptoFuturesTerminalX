@@ -28,6 +28,7 @@ import com.cftx.terminal.ui.theme.CftxTheme
 class MainActivity : FragmentActivity() {
 
     private var openSignalsEventNonce by mutableIntStateOf(0)
+    private var pendingSignalSymbol by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -39,6 +40,7 @@ class MainActivity : FragmentActivity() {
 
         val launchedFromSignalAlert = isSignalNotificationIntent(intent)
         if (launchedFromSignalAlert) {
+            pendingSignalSymbol = extractSignalSymbol(intent)
             openSignalsEventNonce++
         }
 
@@ -48,7 +50,8 @@ class MainActivity : FragmentActivity() {
             CftxTheme {
                 CftxRootNav(
                     app = app,
-                    openSignalsNonce = openSignalsEventNonce
+                    openSignalsNonce = openSignalsEventNonce,
+                    pendingSignalSymbol = pendingSignalSymbol
                 )
             }
         }
@@ -58,6 +61,7 @@ class MainActivity : FragmentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (isSignalNotificationIntent(intent)) {
+            pendingSignalSymbol = extractSignalSymbol(intent)
             openSignalsEventNonce++
         }
     }
@@ -65,6 +69,12 @@ class MainActivity : FragmentActivity() {
     private fun isSignalNotificationIntent(intent: Intent?): Boolean {
         return intent?.getStringExtra(SignalNotificationManager.EXTRA_OPEN_TAB) ==
             SignalNotificationManager.TAB_SIGNALS
+    }
+
+    private fun extractSignalSymbol(intent: Intent?): String? {
+        return intent?.getStringExtra(SignalNotificationManager.EXTRA_SIGNAL_SYMBOL)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
     }
 }
 
@@ -77,7 +87,8 @@ private enum class RootDestination {
 @Composable
 private fun CftxRootNav(
     app: CftxApplication,
-    openSignalsNonce: Int
+    openSignalsNonce: Int,
+    pendingSignalSymbol: String?
 ) {
     val startDirectSignals = openSignalsNonce > 0 && app.secureVault.isSessionAuthenticated()
     var destination by remember {
@@ -135,6 +146,7 @@ private fun CftxRootNav(
                     riskSettingsStore = app.riskSettingsStore,
                     watchlistStore = app.watchlistStore,
                     signalAlertStore = app.signalAlertStore,
+                    signalInboxStore = app.signalInboxStore,
                     signalNotificationManager = app.signalNotificationManager,
                     bybitApiClient = app.bybitApiClient,
                     bybitPrivateApiClient = app.bybitPrivateApiClient,
@@ -146,9 +158,9 @@ private fun CftxRootNav(
                     apkInstaller = app.apkInstaller
                 )
             )
-            LaunchedEffect(openSignalsNonce) {
+            LaunchedEffect(openSignalsNonce, pendingSignalSymbol) {
                 if (openSignalsNonce > 0) {
-                    mainViewModel.selectTab(TerminalTab.SIGNALS)
+                    mainViewModel.openSignalFromNotification(pendingSignalSymbol)
                 }
             }
             MainTerminalScreen(

@@ -9,12 +9,14 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.cftx.terminal.MainActivity
 import com.cftx.terminal.R
+import com.cftx.terminal.data.local.SignalInboxLogic
 import com.cftx.terminal.domain.engine.StrategySignal
 import java.text.DecimalFormat
 import java.text.DecimalFormatSymbols
@@ -69,12 +71,13 @@ class SignalNotificationManager(private val context: Context) {
             append("R:R 1:${"%.1f".format(Locale.US, signal.primaryRiskReward)} • ADX(4h): ${"%.1f".format(Locale.US, signal.adx4h)} • RSI(1h): ${"%.1f".format(Locale.US, signal.rsi14)}")
         }
 
-        val notificationId = (signal.symbol + "_" + signal.direction.name).hashCode() and 0x7FFFFFFF
+        val notificationId = SignalInboxLogic.notificationIdForSymbol(signal.symbol)
         postNotification(
             notificationId = notificationId,
             title = title,
             summary = summary,
-            expandedText = expanded
+            expandedText = expanded,
+            symbol = signal.symbol
         )
         return true
     }
@@ -96,11 +99,16 @@ class SignalNotificationManager(private val context: Context) {
         notificationId: Int,
         title: String,
         summary: String,
-        expandedText: String
+        expandedText: String,
+        symbol: String? = null
     ) {
         val openSignalsIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            data = Uri.parse("cftx://signal/${symbol ?: "ALL"}")
             putExtra(EXTRA_OPEN_TAB, TAB_SIGNALS)
+            if (!symbol.isNullOrBlank()) {
+                putExtra(EXTRA_SIGNAL_SYMBOL, symbol)
+            }
         }
         val pendingIntent = PendingIntent.getActivity(
             context,
@@ -138,6 +146,7 @@ class SignalNotificationManager(private val context: Context) {
         const val CHANNEL_ID = "cftx_trade_signals"
         private const val CHANNEL_NAME = "CFT X Trade Signals"
         const val EXTRA_OPEN_TAB = "extra_open_tab"
+        const val EXTRA_SIGNAL_SYMBOL = "extra_signal_symbol"
         const val TAB_SIGNALS = "SIGNALS"
         private const val TEST_NOTIFICATION_ID = 900_001
         private val VIBRATION_PATTERN = longArrayOf(0L, 220L, 140L, 220L)

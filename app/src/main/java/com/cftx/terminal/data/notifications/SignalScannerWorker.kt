@@ -8,6 +8,7 @@ import com.cftx.terminal.data.api.Candle
 import com.cftx.terminal.data.api.KlineInterval
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SignalAlertStore
+import com.cftx.terminal.data.local.SignalInboxStore
 import com.cftx.terminal.data.local.StrategyFilterMode
 import com.cftx.terminal.data.local.WatchlistStore
 import com.cftx.terminal.domain.engine.StrategyEngine
@@ -39,6 +40,7 @@ class SignalScannerWorker(
         }
 
         val watchlistStore = WatchlistStore(applicationContext)
+        val signalInboxStore = SignalInboxStore(applicationContext)
         val riskSettings = RiskSettingsStore(applicationContext).settings.value
         val marketClient = BybitMarketClient()
         val strategyEngine = StrategyEngine()
@@ -51,6 +53,7 @@ class SignalScannerWorker(
         val trendInterval = if (mode == StrategyFilterMode.STRICT) KlineInterval.H4 else KlineInterval.H1
 
         val nowMs = System.currentTimeMillis()
+        signalInboxStore.refresh(nowMs)
         val gate = Semaphore(permits = 3)
         val evalLeverage = riskSettings.defaultLeverage.coerceIn(1, riskSettings.maxLeverage)
 
@@ -85,6 +88,7 @@ class SignalScannerWorker(
                             )
 
                             val signal = scan.signal ?: return@withPermit
+                            signalInboxStore.upsertSignal(signal, nowMs)
                             if (alertStore.shouldNotify(signal.symbol, signal.direction.name, nowMs)) {
                                 if (notificationManager.showSignalNotification(signal)) {
                                     alertStore.recordNotified(signal.symbol, signal.direction.name, nowMs)

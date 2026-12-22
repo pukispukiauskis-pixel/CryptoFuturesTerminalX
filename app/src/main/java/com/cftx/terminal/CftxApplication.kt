@@ -10,6 +10,7 @@ import com.cftx.terminal.data.local.CftxDatabase
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.local.SignalAlertStore
+import com.cftx.terminal.data.local.SignalInboxStore
 import com.cftx.terminal.data.local.WatchlistStore
 import com.cftx.terminal.data.notifications.BackgroundScannerScheduler
 import com.cftx.terminal.data.notifications.SignalNotificationManager
@@ -29,6 +30,9 @@ class CftxApplication : Application() {
         private set
 
     lateinit var signalAlertStore: SignalAlertStore
+        private set
+
+    lateinit var signalInboxStore: SignalInboxStore
         private set
 
     lateinit var signalNotificationManager: SignalNotificationManager
@@ -64,6 +68,7 @@ class CftxApplication : Application() {
         riskSettingsStore = RiskSettingsStore(this)
         watchlistStore = WatchlistStore(this)
         signalAlertStore = SignalAlertStore(this)
+        signalInboxStore = SignalInboxStore(this)
         signalNotificationManager = SignalNotificationManager(this)
         signalNotificationManager.ensureChannel()
         if (signalAlertStore.backgroundAlertsEnabled.value) {
