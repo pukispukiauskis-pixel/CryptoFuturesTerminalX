@@ -39,10 +39,49 @@
       let candleSeries = null;
       let volumeSeries = null;
       let activePriceLines = [];
+      let currentPriceLine = null;
+      let lastKnownPrice = null;
       let pendingCandles = null;
       let pendingLastCandle = null;
       let pendingPriceLines = null;
       let usingFallback = false;
+
+      function formatAxisPrice(price) {
+        if (typeof price !== 'number' || !isFinite(price)) return '';
+        if (price >= 1000) return price.toFixed(1);
+        if (price >= 1) return price.toFixed(3);
+        return price.toFixed(5);
+      }
+
+      function updateCurrentPriceLine(price, forceRecreate) {
+        if (typeof price !== 'number' || !isFinite(price) || price <= 0) return;
+        lastKnownPrice = price;
+        if (usingFallback || !candleSeries) return;
+
+        if (currentPriceLine && !forceRecreate) {
+          try {
+            currentPriceLine.applyOptions({ price: price });
+            return;
+          } catch (e) {
+            try { candleSeries.removePriceLine(currentPriceLine); } catch (_) {}
+            currentPriceLine = null;
+          }
+        }
+        if (currentPriceLine) {
+          try { candleSeries.removePriceLine(currentPriceLine); } catch (_) {}
+          currentPriceLine = null;
+        }
+        currentPriceLine = candleSeries.createPriceLine({
+          price: price,
+          color: '#FFFFFF',
+          lineWidth: 2,
+          lineStyle: LightweightCharts.LineStyle.Dashed,
+          axisLabelVisible: true,
+          axisLabelColor: '#FFFFFF',
+          axisLabelTextColor: '#0F172A',
+          title: ''
+        });
+      }
 
       function initLightweightChart() {
         if (typeof LightweightCharts === 'undefined') {
@@ -103,9 +142,8 @@
           borderDownColor: '#EF4444',
           wickUpColor: '#10B981',
           wickDownColor: '#EF4444',
-          priceLineColor: '#94A3B8',
-          priceLineStyle: LightweightCharts.LineStyle.Dotted,
-          lastValueVisible: true
+          priceLineVisible: false,
+          lastValueVisible: false
         });
 
         volumeSeries = chart.addHistogramSeries({
@@ -159,6 +197,7 @@
 
         candleSeries.setData(candles);
         volumeSeries.setData(volumes);
+        updateCurrentPriceLine(candles[candles.length - 1].close, false);
 
         if (candles.length > 55) {
           chart.timeScale().setVisibleLogicalRange({
@@ -190,6 +229,7 @@
           low: c.low,
           close: c.close
         });
+        updateCurrentPriceLine(c.close, false);
       }
 
       function applyPriceLines(lines) {
@@ -216,9 +256,16 @@
             lineWidth: item.lineWidth || 1,
             lineStyle: item.lineStyle !== undefined ? item.lineStyle : 2,
             axisLabelVisible: true,
+            axisLabelColor: item.color,
+            axisLabelTextColor: item.axisLabelTextColor || '#0F172A',
             title: item.title || ''
           });
           activePriceLines.push(line);
+        }
+
+        // Keep white current-price line & badge layered clearly on top
+        if (lastKnownPrice !== null) {
+          updateCurrentPriceLine(lastKnownPrice, true);
         }
       }
 
@@ -312,10 +359,31 @@
 
           ctx.fillStyle = l.color;
           ctx.fillRect(plotW + 2, y - 8, rightAxisW - 4, 16);
-          ctx.fillStyle = '#0B0E14';
+          ctx.fillStyle = l.axisLabelTextColor || '#0F172A';
           ctx.font = 'bold 9px sans-serif';
-          ctx.fillText(l.price.toFixed(1), plotW + 5, y + 3);
+          ctx.fillText(formatAxisPrice(l.price), plotW + 5, y + 3);
         });
+
+        // Current price line (#FFFFFF) and high-contrast badge (#0F172A on #FFFFFF)
+        const latestClose = data[data.length - 1].close;
+        if (typeof latestClose === 'number' && isFinite(latestClose) && latestClose > 0) {
+          const yLast = toY(latestClose);
+          ctx.save();
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.lineWidth = 1.8;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(0, yLast);
+          ctx.lineTo(plotW, yLast);
+          ctx.stroke();
+          ctx.restore();
+
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(plotW + 2, yLast - 8, rightAxisW - 4, 16);
+          ctx.fillStyle = '#0F172A';
+          ctx.font = 'bold 9px sans-serif';
+          ctx.fillText(formatAxisPrice(latestClose), plotW + 5, yLast + 3);
+        }
       }
 
       window.cftxSetCandles = function (jsonStr) {

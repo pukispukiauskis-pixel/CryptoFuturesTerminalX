@@ -64,12 +64,18 @@ class PositionsLogicTest {
 
         val lines = PositionsCalculations.buildChartPriceLines(pos)
         assertEquals(6, lines.size)
-        assertEquals("#8B5CF6", lines[0].hexColor) // TP3 violet
-        assertEquals("#10B981", lines[1].hexColor) // TP2 green
-        assertEquals("#10B981", lines[2].hexColor) // TP1 green
-        assertEquals("#22D3EE", lines[3].hexColor) // ENTRY cyan
+        assertEquals("#FBBF24", lines[0].hexColor) // TP3 gold
+        assertEquals("#0F172A", lines[0].axisLabelTextColor)
+        assertEquals("#10B981", lines[1].hexColor) // TP2 emerald
+        assertEquals("#0F172A", lines[1].axisLabelTextColor)
+        assertEquals("#6EE7B7", lines[2].hexColor) // TP1 mint
+        assertEquals("#0F172A", lines[2].axisLabelTextColor)
+        assertEquals("#38BDF8", lines[3].hexColor) // ENTRY cyan
+        assertEquals("#0F172A", lines[3].axisLabelTextColor)
         assertEquals("#EF4444", lines[4].hexColor) // SL red
+        assertEquals("#FFFFFF", lines[4].axisLabelTextColor)
         assertEquals("#F97316", lines[5].hexColor) // LIQ orange
+        assertEquals("#0F172A", lines[5].axisLabelTextColor)
     }
 
     @Test

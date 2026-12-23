@@ -141,9 +141,10 @@ object PositionsCalculations {
                 ChartPriceLine(
                     price = position.tp3Price,
                     title = "TAKE PROFIT 3 (TP3)",
-                    hexColor = "#8B5CF6",
+                    hexColor = "#FBBF24",
                     lineStyle = ChartPriceLine.LINE_STYLE_DOTTED,
-                    lineWidth = 1
+                    lineWidth = 1,
+                    axisLabelTextColor = "#0F172A"
                 )
             )
         }
@@ -154,7 +155,8 @@ object PositionsCalculations {
                     title = "TAKE PROFIT 2 (TP2)",
                     hexColor = "#10B981",
                     lineStyle = ChartPriceLine.LINE_STYLE_DASHED,
-                    lineWidth = 1
+                    lineWidth = 1,
+                    axisLabelTextColor = "#0F172A"
                 )
             )
         }
@@ -163,9 +165,10 @@ object PositionsCalculations {
                 ChartPriceLine(
                     price = position.tp1Price,
                     title = "TAKE PROFIT 1 (TP1)",
-                    hexColor = "#10B981",
+                    hexColor = "#6EE7B7",
                     lineStyle = ChartPriceLine.LINE_STYLE_DASHED,
-                    lineWidth = 1
+                    lineWidth = 1,
+                    axisLabelTextColor = "#0F172A"
                 )
             )
         }
@@ -174,9 +177,10 @@ object PositionsCalculations {
                 ChartPriceLine(
                     price = position.entryPrice,
                     title = "ENTRY (${position.direction} ${position.leverage}x)",
-                    hexColor = "#22D3EE",
+                    hexColor = "#38BDF8",
                     lineStyle = ChartPriceLine.LINE_STYLE_SOLID,
-                    lineWidth = 2
+                    lineWidth = 2,
+                    axisLabelTextColor = "#0F172A"
                 )
             )
         }
@@ -187,7 +191,8 @@ object PositionsCalculations {
                     title = "STOP-LOSS (SL)",
                     hexColor = "#EF4444",
                     lineStyle = ChartPriceLine.LINE_STYLE_DASHED,
-                    lineWidth = 2
+                    lineWidth = 2,
+                    axisLabelTextColor = "#FFFFFF"
                 )
             )
         }
@@ -198,7 +203,8 @@ object PositionsCalculations {
                     title = "LIQUIDATION (LIQ)",
                     hexColor = "#F97316",
                     lineStyle = ChartPriceLine.LINE_STYLE_SOLID,
-                    lineWidth = 2
+                    lineWidth = 2,
+                    axisLabelTextColor = "#0F172A"
                 )
             )
         }

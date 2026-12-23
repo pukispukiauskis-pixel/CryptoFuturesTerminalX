@@ -29,6 +29,15 @@ object CftxColors {
 
     val BiometricCyan = Color(0xFF22D3EE)
 
+    // Chart price lines & axis badges (dark background palette)
+    val ChartCurrentPrice = Color(0xFFFFFFFF)
+    val ChartBadgeDarkText = Color(0xFF0F172A)
+    val ChartEntryCyan = Color(0xFF38BDF8)
+    val ChartStopLossRed = Color(0xFFEF4444)
+    val ChartTp1Mint = Color(0xFF6EE7B7)
+    val ChartTp2Emerald = Color(0xFF10B981)
+    val ChartTp3Gold = Color(0xFFFBBF24)
+
     // Typography tones
     val TextPrimary = Color(0xFFF8FAFC)
     val TextSecondary = Color(0xFF94A3B8)

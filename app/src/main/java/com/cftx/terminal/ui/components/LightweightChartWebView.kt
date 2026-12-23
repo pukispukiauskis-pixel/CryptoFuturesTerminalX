@@ -29,7 +29,8 @@ data class ChartPriceLine(
     val title: String,
     val hexColor: String,
     val lineStyle: Int = LINE_STYLE_DASHED,
-    val lineWidth: Int = 1
+    val lineWidth: Int = 1,
+    val axisLabelTextColor: String = "#0F172A"
 ) {
     companion object {
         const val LINE_STYLE_SOLID = 0
@@ -181,6 +182,7 @@ private fun encodePriceLines(lines: List<ChartPriceLine>): String {
                 put("color", l.hexColor)
                 put("lineStyle", l.lineStyle)
                 put("lineWidth", l.lineWidth)
+                put("axisLabelTextColor", l.axisLabelTextColor)
             }
         )
     }

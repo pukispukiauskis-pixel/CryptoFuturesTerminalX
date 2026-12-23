@@ -1310,7 +1310,7 @@ private fun SniperSignalCard(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "ENTRY",
-                    color = CftxColors.TextSecondary,
+                    color = CftxColors.ChartEntryCyan,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 0.6.sp
@@ -1318,7 +1318,7 @@ private fun SniperSignalCard(
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = formatPrice(signal.entryPrice),
-                    color = CftxColors.TextPrimary,
+                    color = CftxColors.ChartEntryCyan,
                     fontSize = 14.5.sp,
                     fontWeight = FontWeight.ExtraBold,
                     maxLines = 1,
@@ -1456,19 +1456,19 @@ private fun SniperSignalCard(
         ) {
             Text(
                 text = "TP1 (1:1.5): ${formatPrice(signal.tp1Price)}",
-                color = CftxColors.LongGreen,
+                color = CftxColors.ChartTp1Mint,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold
             )
             Text(
                 text = "TP2 (1:2.5): ${formatPrice(signal.tp2Price)}",
-                color = CftxColors.LongGreen,
+                color = CftxColors.ChartTp2Emerald,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold
             )
             Text(
                 text = "TP3 (1:4): ${formatPrice(signal.tp3Price)}",
-                color = CftxColors.AccentPurpleBright,
+                color = CftxColors.ChartTp3Gold,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold
             )
@@ -1820,9 +1820,9 @@ private fun PriceRangeVisualizer(
             val labelOffset = (maxWidth * clamped) - 18.dp
             Text(
                 text = "Entry",
-                color = CftxColors.TextPrimary,
+                color = CftxColors.ChartEntryCyan,
                 fontSize = 11.5.sp,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = FontWeight.Bold,
                 modifier = Modifier.offset(x = labelOffset.coerceIn(0.dp, maxWidth - 36.dp))
             )
         }
@@ -1862,8 +1862,9 @@ private fun PriceRangeVisualizer(
             drawRoundRect(
                 brush = Brush.horizontalGradient(
                     colors = listOf(
-                        CftxColors.LongGreen.copy(alpha = 0.22f),
-                        CftxColors.LongGreen
+                        CftxColors.ChartTp1Mint.copy(alpha = 0.35f),
+                        CftxColors.ChartTp2Emerald,
+                        CftxColors.ChartTp3Gold
                     ),
                     startX = entryX,
                     endX = size.width
@@ -1874,7 +1875,7 @@ private fun PriceRangeVisualizer(
             )
 
             drawLine(
-                color = CftxColors.TextPrimary,
+                color = CftxColors.ChartEntryCyan,
                 start = Offset(entryX, 0f),
                 end = Offset(entryX, size.height),
                 strokeWidth = 2.4.dp.toPx()

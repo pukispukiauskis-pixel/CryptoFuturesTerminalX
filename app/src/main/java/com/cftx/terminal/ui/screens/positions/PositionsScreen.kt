@@ -457,12 +457,19 @@ private fun LiveCandlestickChartCard(
                 )
                 if (uiState.livePrice != null) {
                     Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = "$${formatPrice(uiState.livePrice)}",
-                        color = CftxColors.LongGreen,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(CftxColors.ChartCurrentPrice)
+                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "$${formatPrice(uiState.livePrice)}",
+                            color = CftxColors.ChartBadgeDarkText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
                 }
             }
 
@@ -768,19 +775,22 @@ private fun ActivePositionControlCard(
         TpPlanRow(
             label = "TP1: 50% at $${formatPrice(position.tp1Price)}",
             percentMove = PositionsCalculations.calculatePercentMove(position.entryPrice, position.tp1Price),
-            suffix = "— Move SL to Breakeven"
+            suffix = "— Move SL to Breakeven",
+            accentColor = CftxColors.ChartTp1Mint
         )
         Spacer(modifier = Modifier.height(5.dp))
         TpPlanRow(
             label = "TP2: 30% at $${formatPrice(position.tp2Price)}",
             percentMove = PositionsCalculations.calculatePercentMove(position.entryPrice, position.tp2Price),
-            suffix = ""
+            suffix = "",
+            accentColor = CftxColors.ChartTp2Emerald
         )
         Spacer(modifier = Modifier.height(5.dp))
         TpPlanRow(
             label = "TP3: 20% at $${formatPrice(position.tp3Price)}",
             percentMove = PositionsCalculations.calculatePercentMove(position.entryPrice, position.tp3Price),
-            suffix = if (position.trailingActive) "— Trailing active" else "— Trail after TP1"
+            suffix = if (position.trailingActive) "— Trailing active" else "— Trail after TP1",
+            accentColor = CftxColors.ChartTp3Gold
         )
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -874,7 +884,8 @@ private fun ActivePositionControlCard(
 private fun TpPlanRow(
     label: String,
     percentMove: Double,
-    suffix: String
+    suffix: String,
+    accentColor: Color = CftxColors.ChartTp2Emerald
 ) {
     val pctSign = if (percentMove >= 0.0) "+" else ""
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -886,7 +897,7 @@ private fun TpPlanRow(
         )
         Text(
             text = "($pctSign${"%.1f".format(Locale.US, percentMove)}%)",
-            color = CftxColors.LongGreen,
+            color = accentColor,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold
         )
