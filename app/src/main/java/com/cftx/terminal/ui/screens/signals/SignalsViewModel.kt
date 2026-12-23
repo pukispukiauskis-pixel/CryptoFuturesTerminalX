@@ -628,9 +628,12 @@ class SignalsViewModel(
     }
 
     private fun observeRiskDefaults() {
+        var lastBtcAlignment = riskSettingsStore.settings.value.btcTrendAlignmentEnabled
         viewModelScope.launch {
             riskSettingsStore.settings.collect { settings ->
                 val modeChanged = settings.strategyMode != _uiState.value.strategyMode
+                val btcAlignChanged = settings.btcTrendAlignmentEnabled != lastBtcAlignment
+                lastBtcAlignment = settings.btcTrendAlignmentEnabled
                 _uiState.update { state ->
                     val targetLev = settings.defaultLeverage.coerceIn(1, settings.maxLeverage)
                     val calc = state.activeSignal?.let {
@@ -650,7 +653,7 @@ class SignalsViewModel(
                         calculation = calc
                     )
                 }
-                if (modeChanged) {
+                if (modeChanged || btcAlignChanged) {
                     rejectedSignalKeys.clear()
                     scanMarket(manual = false)
                 }
@@ -793,15 +796,15 @@ class SignalsViewModel(
         val evalEquity = currentState.balance.totalEquityUsdt.takeIf { it > 0.0 } ?: 10_000.0
         val evalAvail = currentState.balance.availableUsdt.takeIf { it > 0.0 } ?: evalEquity
 
-        // Compute BTCUSDT higher-timeframe trend bias once for altcoin alignment filtering
-        val btcTrendBias: TrendBias? = if (enforceBtcAlignment) {
-            val btcTrendRes = bybitMarketClient.fetchKlines("BTCUSDT", trendInterval, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
-            btcTrendRes.getOrNull()?.let { candles ->
-                val closedBtcTrend = dropFormingCandle(candles, trendInterval, nowMs)
-                StrategyEngine.evaluateTrendBias(closedBtcTrend, mode)
-            }
+        // Fetch BTCUSDT higher-timeframe trend klines at most ONCE per scan cycle (cached & reused if BTCUSDT is in Watchlist)
+        val cachedBtcTrendResult: Result<List<Candle>>? = if (enforceBtcAlignment) {
+            bybitMarketClient.fetchKlines("BTCUSDT", trendInterval, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
         } else {
             null
+        }
+        val btcTrendBias: TrendBias? = cachedBtcTrendResult?.getOrNull()?.let { candles ->
+            val closedBtcTrend = dropFormingCandle(candles, trendInterval, nowMs)
+            StrategyEngine.evaluateTrendBias(closedBtcTrend, mode)
         }
 
         val concurrencyGate = Semaphore(permits = 4)
@@ -813,12 +816,13 @@ class SignalsViewModel(
                         val entryDeferred = async {
                             bybitMarketClient.fetchKlines(symbol, entryInterval, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
                         }
-                        val trendDeferred = async {
+                        val trendRes = if (symbol.equals("BTCUSDT", ignoreCase = true) && cachedBtcTrendResult != null) {
+                            cachedBtcTrendResult
+                        } else {
                             bybitMarketClient.fetchKlines(symbol, trendInterval, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
                         }
 
                         val entryRes = entryDeferred.await()
-                        val trendRes = trendDeferred.await()
 
                         if (entryRes.isFailure || trendRes.isFailure) {
                             val err = entryRes.exceptionOrNull()?.message

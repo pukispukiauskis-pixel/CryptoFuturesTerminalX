@@ -15,6 +15,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
@@ -451,9 +453,9 @@ class BybitPrivateApiClient(
                 put("orderType", "Market")
                 put("qty", entryQtyFormatted)
                 put("timeInForce", "IOC")
-                put("stopLoss", formatOrderPrice(slPrice))
+                put("stopLoss", formatOrderPrice(slPrice, symbol))
                 if (!useMultiTp) {
-                    put("takeProfit", formatOrderPrice(takeProfitPrice))
+                    put("takeProfit", formatOrderPrice(takeProfitPrice, symbol))
                 }
                 put("tpslMode", "Full")
                 put("positionIdx", positionIdx)
@@ -489,7 +491,7 @@ class BybitPrivateApiClient(
                         put("side", closeSide)
                         put("orderType", "Limit")
                         put("qty", leg.qtyFormatted)
-                        put("price", formatOrderPrice(leg.price))
+                        put("price", formatOrderPrice(leg.price, symbol))
                         put("timeInForce", "GTC")
                         put("reduceOnly", true)
                         put("positionIdx", resolvedPositionIdx)
@@ -620,8 +622,8 @@ class BybitPrivateApiClient(
                 put("symbol", symbol)
                 put("tpslMode", "Full")
                 put("positionIdx", positionIdx)
-                stopLossPrice?.let { put("stopLoss", formatOrderPrice(it)) }
-                takeProfitPrice?.let { put("takeProfit", formatOrderPrice(it)) }
+                stopLossPrice?.let { put("stopLoss", formatOrderPrice(it, symbol)) }
+                takeProfitPrice?.let { put("takeProfit", formatOrderPrice(it, symbol)) }
             }.toString()
         }
 
@@ -1056,6 +1058,47 @@ class BybitPrivateApiClient(
             }
         }
 
+        internal fun isPriceAlreadyPastStopError(retCode: Int?, message: String?): Boolean {
+            if (retCode == RET_CODE_TRADING_STOP_NOT_MODIFIED) return true
+            val lower = message?.lowercase(Locale.US).orEmpty()
+            return lower.contains("less than base_price") ||
+                lower.contains("greater than base_price") ||
+                lower.contains("less than mark") ||
+                lower.contains("greater than mark") ||
+                lower.contains("less than last") ||
+                lower.contains("greater than last") ||
+                lower.contains("not modified") ||
+                lower.contains("sl trigger price")
+        }
+
+        internal fun tickSizeForSymbol(symbol: String, price: Double): Double {
+            val norm = symbol.trim().uppercase(Locale.US)
+            return when {
+                norm.startsWith("BTC") -> 0.1
+                norm.startsWith("ETH") || norm.startsWith("BNB") || norm.startsWith("SOL") || norm.startsWith("AVAX") -> 0.01
+                norm.startsWith("LINK") -> 0.001
+                norm.startsWith("XRP") || norm.startsWith("SUI") || norm.startsWith("ADA") -> 0.0001
+                norm.startsWith("DOGE") -> 0.00001
+                price >= 1000.0 -> 0.1
+                price >= 10.0 -> 0.01
+                price >= 1.0 -> 0.001
+                price >= 0.1 -> 0.0001
+                else -> 0.00001
+            }
+        }
+
+        internal fun quantizePriceToTick(
+            price: Double,
+            symbol: String = "",
+            roundingMode: RoundingMode = RoundingMode.HALF_UP
+        ): Double {
+            if (price <= 0.0 || price.isNaN() || price.isInfinite()) return 0.0
+            val tick = tickSizeForSymbol(symbol, price)
+            val tickBd = BigDecimal.valueOf(tick)
+            val steps = BigDecimal.valueOf(price).divide(tickBd, 0, roundingMode)
+            return steps.multiply(tickBd).toDouble()
+        }
+
         internal fun formatOrderQty(symbol: String, qty: Double): String {
             return when {
                 symbol.startsWith("BTC", ignoreCase = true) -> String.format(Locale.US, "%.3f", qty.coerceAtLeast(0.001))
@@ -1064,12 +1107,16 @@ class BybitPrivateApiClient(
             }
         }
 
-        internal fun formatOrderPrice(price: Double): String {
-            return if (price >= 100.0) {
-                String.format(Locale.US, "%.2f", price)
-            } else {
-                String.format(Locale.US, "%.3f", price)
-            }
+        internal fun formatOrderPrice(price: Double, symbol: String = ""): String {
+            if (price <= 0.0 || price.isNaN() || price.isInfinite()) return "0"
+            val tick = tickSizeForSymbol(symbol, price)
+            val tickBd = BigDecimal.valueOf(tick)
+            val scale = tickBd.stripTrailingZeros().scale().coerceAtLeast(0)
+            val quantized = BigDecimal.valueOf(price)
+                .divide(tickBd, 0, RoundingMode.HALF_UP)
+                .multiply(tickBd)
+                .setScale(scale, RoundingMode.HALF_UP)
+            return quantized.toPlainString()
         }
     }
 }

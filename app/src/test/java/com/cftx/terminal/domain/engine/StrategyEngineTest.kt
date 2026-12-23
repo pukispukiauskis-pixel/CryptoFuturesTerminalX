@@ -311,6 +311,22 @@ class StrategyEngineTest {
         )
         assertNull(blocked.signal)
         assertTrue(blocked.statusNote.contains("Blocked by BTC alignment", ignoreCase = true))
+
+        // When BTC data fails to load (btcTrendBias == null), never crash or falsely block
+        val fallbackAllowed = engine.evaluatePair(
+            symbol = "ETHUSDT",
+            candles1h = candles1h,
+            candles4h = candles4h,
+            leverage = 5,
+            btcTrendBias = null,
+            enforceBtcAlignment = true
+        )
+        assertNotNull("Null BTC trend bias must safely allow signal without crashing", fallbackAllowed.signal)
+
+        // Division-by-zero protection on flat high==low candle
+        val flatCandle = Candle(0L, open = 100.0, high = 100.0, low = 100.0, close = 100.0, volume = 0.0)
+        assertTrue(!StrategyEngine.passesCloseLocationFilter(flatCandle, TradeDirection.LONG))
+        assertTrue(!StrategyEngine.passesCloseLocationFilter(flatCandle, TradeDirection.SHORT))
     }
 
     @Test

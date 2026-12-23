@@ -4,6 +4,7 @@ import com.cftx.terminal.data.local.PositionEntity
 import com.cftx.terminal.data.local.TradeJournalDao
 import com.cftx.terminal.data.local.TradeJournalEntity
 import com.cftx.terminal.data.local.TradingMode
+import java.math.RoundingMode
 import java.util.Locale
 import kotlin.math.abs
 
@@ -79,14 +80,14 @@ data class ExchangeClosedNotice(
 data class AutoBreakevenNotice(
     val symbol: String,
     val direction: String,
-    val breakevenStopLoss: Double
+    val breakevenStopLoss: Double,
+    val skippedReason: String? = null
 ) {
     fun formatBanner(): String {
-        val priceFormatted = if (breakevenStopLoss >= 100.0) {
-            String.format(Locale.US, "%.2f", breakevenStopLoss)
-        } else {
-            String.format(Locale.US, "%.3f", breakevenStopLoss)
+        if (!skippedReason.isNullOrBlank()) {
+            return "$symbol TP1 suveikė ($skippedReason)"
         }
+        val priceFormatted = BybitPrivateApiClient.formatOrderPrice(breakevenStopLoss, symbol)
         return "$symbol TP1 suveikė → SL automatiškai perkeltas į Breakeven ($$priceFormatted)"
     }
 }
@@ -166,32 +167,57 @@ class PositionSyncEngine(
             if (autoBreakevenAfterTp1Enabled && existing != null && !existing.tp1Hit) {
                 val referenceInitial = existing.initialSizeBase.takeIf { it > 0.0 } ?: existing.sizeBase
                 if (isTp1ReductionDetected(referenceInitial, remote.sizeBase)) {
-                    val beSl = calculateBreakevenSlWithFeeBuffer(remote.entryPrice, remote.direction)
+                    val beSl = calculateBreakevenSlWithFeeBuffer(
+                        entryPrice = remote.entryPrice,
+                        direction = remote.direction,
+                        symbol = remote.symbol
+                    )
+                    val tickTol = BybitPrivateApiClient.tickSizeForSymbol(remote.symbol, remote.entryPrice) * 0.5
                     val isLong = remote.direction.equals("LONG", ignoreCase = true)
-                    val shouldUpdateSl = if (isLong) {
-                        remote.stopLossPrice < beSl
+                    val alreadyProtected = if (isLong) {
+                        remote.stopLossPrice >= beSl - tickTol
                     } else {
-                        remote.stopLossPrice <= 0.0 || remote.stopLossPrice > beSl
+                        remote.stopLossPrice > 0.0 && remote.stopLossPrice <= beSl + tickTol
                     }
-                    if (shouldUpdateSl && beSl > 0.0) {
+                    if (!alreadyProtected && beSl > 0.0) {
                         val stopRes = remoteSource.setTradingStop(
                             symbol = remote.symbol,
                             stopLossPrice = beSl,
                             direction = remote.direction
                         )
-                        if (stopRes is BybitApiResult.Success) {
-                            markTp1Hit = true
-                            effectiveRemote = remote.copy(stopLossPrice = beSl)
-                            breakevenNotices.add(
-                                AutoBreakevenNotice(
-                                    symbol = remote.symbol,
-                                    direction = remote.direction,
-                                    breakevenStopLoss = beSl
+                        when (stopRes) {
+                            is BybitApiResult.Success -> {
+                                markTp1Hit = true
+                                effectiveRemote = remote.copy(stopLossPrice = beSl)
+                                breakevenNotices.add(
+                                    AutoBreakevenNotice(
+                                        symbol = remote.symbol,
+                                        direction = remote.direction,
+                                        breakevenStopLoss = beSl
+                                    )
                                 )
-                            )
+                            }
+                            is BybitApiResult.ApiError -> {
+                                // If price already retraced past breakeven (or position is zero / stop unchanged),
+                                // mark tp1Hit=true so sync never spams /v5/position/trading-stop every 7 seconds.
+                                if (BybitPrivateApiClient.isPriceAlreadyPastStopError(stopRes.retCode, stopRes.message) ||
+                                    BybitPrivateApiClient.isPositionZeroError(stopRes.retCode, stopRes.message)
+                                ) {
+                                    markTp1Hit = true
+                                    breakevenNotices.add(
+                                        AutoBreakevenNotice(
+                                            symbol = remote.symbol,
+                                            direction = remote.direction,
+                                            breakevenStopLoss = beSl,
+                                            skippedReason = "kaina jau prakirto Breakeven — esamas SL paliktas"
+                                        )
+                                    )
+                                }
+                            }
+                            else -> Unit
                         }
                     } else {
-                        // Already protected at or beyond breakeven
+                        // Already protected at or beyond breakeven — set flag to prevent any future calls
                         markTp1Hit = true
                     }
                 }
@@ -434,13 +460,20 @@ class PositionSyncEngine(
             return reduction in TP1_REDUCTION_MIN_RATIO..TP1_REDUCTION_MAX_RATIO
         }
 
-        fun calculateBreakevenSlWithFeeBuffer(entryPrice: Double, direction: String): Double {
+        fun calculateBreakevenSlWithFeeBuffer(
+            entryPrice: Double,
+            direction: String,
+            symbol: String = ""
+        ): Double {
             if (entryPrice <= 0.0) return 0.0
-            return if (direction.equals("LONG", ignoreCase = true)) {
+            val isLong = direction.equals("LONG", ignoreCase = true)
+            val raw = if (isLong) {
                 entryPrice * (1.0 + BREAKEVEN_FEE_BUFFER_RATIO)
             } else {
                 entryPrice * (1.0 - BREAKEVEN_FEE_BUFFER_RATIO)
             }
+            val rounding = if (isLong) RoundingMode.CEILING else RoundingMode.FLOOR
+            return BybitPrivateApiClient.quantizePriceToTick(raw, symbol = symbol, roundingMode = rounding)
         }
     }
 }

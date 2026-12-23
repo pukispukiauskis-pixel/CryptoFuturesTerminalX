@@ -63,17 +63,18 @@ class SignalScannerWorker(
         signalInboxStore.refresh(nowMs)
         val openPositionSymbols = fetchOpenPositionSymbols(riskSettings)
         val enforceBtcAlignment = riskSettings.btcTrendAlignmentEnabled
-        val btcTrendBias = if (enforceBtcAlignment) {
+        val cachedBtcTrendResult = if (enforceBtcAlignment) {
             marketClient.fetchKlines(
                 symbol = "BTCUSDT",
                 interval = trendInterval,
                 limit = BybitMarketClient.DEFAULT_CANDLE_LIMIT
-            ).getOrNull()?.let { candles ->
-                val closedBtcTrend = dropFormingCandle(candles, trendInterval, nowMs)
-                StrategyEngine.evaluateTrendBias(closedBtcTrend, mode)
-            }
+            )
         } else {
             null
+        }
+        val btcTrendBias = cachedBtcTrendResult?.getOrNull()?.let { candles ->
+            val closedBtcTrend = dropFormingCandle(candles, trendInterval, nowMs)
+            StrategyEngine.evaluateTrendBias(closedBtcTrend, mode)
         }
         val gate = Semaphore(permits = 3)
         val evalLeverage = riskSettings.defaultLeverage.coerceIn(1, riskSettings.maxLeverage)
@@ -88,11 +89,15 @@ class SignalScannerWorker(
                                 interval = entryInterval,
                                 limit = BybitMarketClient.DEFAULT_CANDLE_LIMIT
                             )
-                            val trendRes = marketClient.fetchKlines(
-                                symbol = symbol,
-                                interval = trendInterval,
-                                limit = BybitMarketClient.DEFAULT_CANDLE_LIMIT
-                            )
+                            val trendRes = if (symbol.equals("BTCUSDT", ignoreCase = true) && cachedBtcTrendResult != null) {
+                                cachedBtcTrendResult
+                            } else {
+                                marketClient.fetchKlines(
+                                    symbol = symbol,
+                                    interval = trendInterval,
+                                    limit = BybitMarketClient.DEFAULT_CANDLE_LIMIT
+                                )
+                            }
                             if (entryRes.isFailure || trendRes.isFailure) return@withPermit
 
                             val closedEntry = dropFormingCandle(entryRes.getOrDefault(emptyList()), entryInterval, nowMs)

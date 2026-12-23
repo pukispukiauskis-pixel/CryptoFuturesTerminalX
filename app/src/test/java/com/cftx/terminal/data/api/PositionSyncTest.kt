@@ -40,7 +40,8 @@ class PositionSyncTest {
     private class FakeBybitRemoteSource(
         var hasCreds: Boolean = true,
         var openPositionsResult: BybitApiResult<List<BybitOpenPosition>> = BybitApiResult.Success(emptyList()),
-        var closedPnlBySymbol: Map<String, BybitApiResult<List<BybitClosedPnlRecord>>> = emptyMap()
+        var closedPnlBySymbol: Map<String, BybitApiResult<List<BybitClosedPnlRecord>>> = emptyMap(),
+        var setTradingStopResult: BybitApiResult<Unit> = BybitApiResult.Success(Unit)
     ) : BybitPositionRemoteSource {
         val closedPnlQueriedSymbols = mutableListOf<String>()
         val tradingStopsUpdated = mutableListOf<Triple<String, Double, String>>()
@@ -60,7 +61,7 @@ class PositionSyncTest {
             direction: String
         ): BybitApiResult<Unit> {
             tradingStopsUpdated.add(Triple(symbol, stopLossPrice, direction))
-            return BybitApiResult.Success(Unit)
+            return setTradingStopResult
         }
     }
 
@@ -283,10 +284,74 @@ class PositionSyncTest {
     }
 
     @Test
-    fun autoBreakevenAfterTp1_shortUsesMinusFeeBufferAndRespectsToggleOff() {
-        assertEquals(99.9, PositionSyncEngine.calculateBreakevenSlWithFeeBuffer(100.0, "SHORT"), 0.0001)
-        assertEquals(100.1, PositionSyncEngine.calculateBreakevenSlWithFeeBuffer(100.0, "LONG"), 0.0001)
+    fun autoBreakevenAfterTp1_shortUsesMinusFeeBufferAndRespectsTickSizeAndToggleOff() = runBlocking {
+        assertEquals(99.9, PositionSyncEngine.calculateBreakevenSlWithFeeBuffer(100.0, "SHORT", "SOLUSDT"), 0.0001)
+        assertEquals(100.1, PositionSyncEngine.calculateBreakevenSlWithFeeBuffer(100.0, "LONG", "SOLUSDT"), 0.0001)
+
+        // Symbol-aware tickSize quantization: BTCUSDT=0.1, XRPUSDT=0.0001, DOGEUSDT=0.00001
+        assertEquals("90213.6", BybitPrivateApiClient.formatOrderPrice(
+            PositionSyncEngine.calculateBreakevenSlWithFeeBuffer(90123.4, "LONG", "BTCUSDT"),
+            "BTCUSDT"
+        ))
+        assertEquals("2.4024", BybitPrivateApiClient.formatOrderPrice(
+            PositionSyncEngine.calculateBreakevenSlWithFeeBuffer(2.4000, "LONG", "XRPUSDT"),
+            "XRPUSDT"
+        ))
+        assertEquals("0.19980", BybitPrivateApiClient.formatOrderPrice(
+            PositionSyncEngine.calculateBreakevenSlWithFeeBuffer(0.20000, "SHORT", "DOGEUSDT"),
+            "DOGEUSDT"
+        ))
+
         assertTrue(PositionSyncEngine.isTp1ReductionDetected(initialSizeBase = 0.10, currentSizeBase = 0.05))
         assertFalse(PositionSyncEngine.isTp1ReductionDetected(initialSizeBase = 0.10, currentSizeBase = 0.08))
+
+        // Toggle OFF -> zero trading-stop calls
+        val initialEth = sampleOpenEthPosition().copy(sizeBase = 0.10, initialSizeBase = 0.10, tp1Hit = false)
+        val store = FakeLocalPositionStore(initialPositions = listOf(initialEth))
+        val remoteHalf = BybitOpenPosition(
+            symbol = "ETHUSDT", baseAsset = "ETH", direction = "LONG", sizeBase = 0.05,
+            entryPrice = 3200.0, leverage = 5, marginMode = "Isolated", marginUsdt = 32.0,
+            liquidationPrice = 2580.0, stopLossPrice = 3100.0, takeProfitPrice = 0.0, unrealizedPnlUsdt = 4.0
+        )
+        val remote = FakeBybitRemoteSource(openPositionsResult = BybitApiResult.Success(listOf(remoteHalf)))
+        val engine = PositionSyncEngine(remote, store)
+        engine.syncWithExchange(autoBreakevenAfterTp1Enabled = false)
+        assertEquals(0, remote.tradingStopsUpdated.size)
+    }
+
+    @Test
+    fun autoBreakevenAfterTp1_priceAlreadyCrossedBreakeven_doesNotCrashOrSpamRetries() = runBlocking {
+        val initialEth = sampleOpenEthPosition().copy(
+            sizeBase = 0.10,
+            initialSizeBase = 0.10,
+            entryPrice = 3200.0,
+            stopLossPrice = 3100.0,
+            tp1Hit = false
+        )
+        val store = FakeLocalPositionStore(initialPositions = listOf(initialEth))
+        val remoteHalf = BybitOpenPosition(
+            symbol = "ETHUSDT", baseAsset = "ETH", direction = "LONG", sizeBase = 0.05,
+            entryPrice = 3200.0, leverage = 5, marginMode = "Isolated", marginUsdt = 32.0,
+            liquidationPrice = 2580.0, stopLossPrice = 3100.0, takeProfitPrice = 0.0, unrealizedPnlUsdt = -0.5
+        )
+        val remote = FakeBybitRemoteSource(
+            openPositionsResult = BybitApiResult.Success(listOf(remoteHalf)),
+            setTradingStopResult = BybitApiResult.ApiError(
+                retCode = 10001,
+                message = "Bybit Error [/v5/position/trading-stop]: StopLoss set for Buy position should be less than base_price (code 10001)"
+            )
+        )
+
+        val engine = PositionSyncEngine(remote, store)
+        val report1 = engine.syncWithExchange(autoBreakevenAfterTp1Enabled = true)
+        assertEquals(1, remote.tradingStopsUpdated.size)
+        assertTrue(store.positions[initialEth.id]!!.tp1Hit)
+        assertEquals(1, report1.breakevenMoved.size)
+        assertTrue(report1.breakevenMoved.first().formatBanner().contains("Breakeven"))
+
+        // Subsequent 7-second syncs MUST NOT spam /v5/position/trading-stop again!
+        engine.syncWithExchange(autoBreakevenAfterTp1Enabled = true)
+        engine.syncWithExchange(autoBreakevenAfterTp1Enabled = true)
+        assertEquals(1, remote.tradingStopsUpdated.size)
     }
 }
