@@ -18,6 +18,7 @@ import org.json.JSONObject
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -179,9 +180,29 @@ class BybitPrivateApiClient(
     private val tradingModeProvider: () -> TradingMode = { TradingMode.LIVE },
     private val baseUrlProvider: (() -> String)? = null
 ) {
+    private data class RequestContext(
+        val mode: TradingMode,
+        val baseUrl: String,
+        val creds: BybitCredentials
+    )
+
+    @Volatile
+    private var serverTimeOffsetMs: Long = 0L
+
     fun currentTradingMode(): TradingMode = tradingModeProvider()
 
     fun resolveBaseUrl(): String = baseUrlProvider?.invoke() ?: baseUrl
+
+    /**
+     * Atomically captures (mode, baseUrl, credentials) at the start of an API operation so
+     * a mid-flight DEMO <-> LIVE switch can never send DEMO keys to api.bybit.com or vice versa.
+     */
+    private fun captureRequestContext(): RequestContext? {
+        val mode = tradingModeProvider()
+        val url = baseUrlProvider?.invoke() ?: baseUrl
+        val creds = credentialsProvider.getCredentials() ?: return null
+        return RequestContext(mode = mode, baseUrl = url, creds = creds)
+    }
 
     fun missingKeysResult(): BybitApiResult.MissingApiKeys {
         val label = if (currentTradingMode() == TradingMode.DEMO) {
@@ -198,11 +219,11 @@ class BybitPrivateApiClient(
      * GET /v5/account/wallet-balance?accountType=UNIFIED
      */
     suspend fun getWalletBalance(): BybitApiResult<WalletBalanceSnapshot> = withContext(Dispatchers.IO) {
-        val creds = credentialsProvider.getCredentials()
+        val ctx = captureRequestContext()
             ?: return@withContext missingKeysResult()
 
         val query = "accountType=UNIFIED"
-        val response = executeSignedGet("/v5/account/wallet-balance", query, creds)
+        val response = executeSignedGet("/v5/account/wallet-balance", query, ctx)
         when (response) {
             is BybitApiResult.Success -> parseWalletBalance(response.data)
             is BybitApiResult.ApiError -> response
@@ -215,11 +236,11 @@ class BybitPrivateApiClient(
      * GET /v5/position/list?category=linear&settleCoin=USDT
      */
     suspend fun getOpenPositions(): BybitApiResult<List<BybitOpenPosition>> = withContext(Dispatchers.IO) {
-        val creds = credentialsProvider.getCredentials()
+        val ctx = captureRequestContext()
             ?: return@withContext missingKeysResult()
 
         val query = "category=linear&settleCoin=USDT"
-        val response = executeSignedGet("/v5/position/list", query, creds)
+        val response = executeSignedGet("/v5/position/list", query, ctx)
         when (response) {
             is BybitApiResult.Success -> parseOpenPositions(response.data)
             is BybitApiResult.ApiError -> response
@@ -235,13 +256,13 @@ class BybitPrivateApiClient(
         symbol: String,
         limit: Int = 5
     ): BybitApiResult<List<BybitClosedPnlRecord>> = withContext(Dispatchers.IO) {
-        val creds = credentialsProvider.getCredentials()
+        val ctx = captureRequestContext()
             ?: return@withContext missingKeysResult()
 
         val cleanSymbol = symbol.trim().uppercase(Locale.US)
         val clampedLimit = limit.coerceIn(1, 50)
         val query = "category=linear&symbol=$cleanSymbol&limit=$clampedLimit"
-        val response = executeSignedGet("/v5/position/closed-pnl", query, creds)
+        val response = executeSignedGet("/v5/position/closed-pnl", query, ctx)
         when (response) {
             is BybitApiResult.Success -> parseClosedPnl(response.data)
             is BybitApiResult.ApiError -> response
@@ -252,18 +273,21 @@ class BybitPrivateApiClient(
 
     /**
      * Prepares Isolated margin mode and selected leverage prior to opening an order.
-     * - Uses Bybit V5 UTA endpoint: POST /v5/account/set-margin-mode (ISOLATED_MARGIN).
-     * - Does NOT call UTA-forbidden /v5/position/switch-isolated; safely skips non-critical
-     *   margin-mode errors (including 100028 / 110026 / already isolated) so /v5/order/create proceeds.
-     * - Calls POST /v5/position/set-leverage and safely accepts 110043 (leverage already set).
      */
     suspend fun enforceIsolatedAndLeverage(
         symbol: String,
         leverage: Int
     ): BybitApiResult<Unit> = withContext(Dispatchers.IO) {
-        val creds = credentialsProvider.getCredentials()
+        val ctx = captureRequestContext()
             ?: return@withContext missingKeysResult()
+        enforceIsolatedAndLeverageWithContext(symbol, leverage, ctx)
+    }
 
+    private fun enforceIsolatedAndLeverageWithContext(
+        symbol: String,
+        leverage: Int,
+        ctx: RequestContext
+    ): BybitApiResult<Unit> {
         val levStr = leverage.coerceIn(1, 50).toString()
 
         // Step 1: Set UTA account margin mode to ISOLATED_MARGIN
@@ -274,18 +298,16 @@ class BybitPrivateApiClient(
         val marginRes = executeSignedPost(
             path = "/v5/account/set-margin-mode",
             jsonBody = utaMarginBody,
-            creds = creds,
+            ctx = ctx,
             acceptedRetCodes = setOf(0, RET_CODE_MARGIN_MODE_NOT_MODIFIED)
         )
         if (marginRes is BybitApiResult.ApiError) {
             if (isFatalAuthOrRateError(marginRes.retCode)) {
-                return@withContext marginRes
+                return marginRes
             }
-            // Non-critical margin-mode responses (100028 unified account forbidden, already isolated,
-            // active position preventing switch, etc.) are logged and never block /v5/order/create.
             logPreOrderWarning("/v5/account/set-margin-mode", marginRes.retCode, marginRes.message)
         } else if (marginRes is BybitApiResult.MissingApiKeys || marginRes is BybitApiResult.SafetyBlocked) {
-            return@withContext marginRes
+            return marginRes
         }
 
         // Step 2: Set symbol leverage (safely skips 110043 "not modified" and 100028 on UTA)
@@ -299,10 +321,10 @@ class BybitPrivateApiClient(
         val levRes = executeSignedPost(
             path = "/v5/position/set-leverage",
             jsonBody = levBody,
-            creds = creds,
+            ctx = ctx,
             acceptedRetCodes = setOf(0, RET_CODE_LEVERAGE_NOT_MODIFIED)
         )
-        when (levRes) {
+        return when (levRes) {
             is BybitApiResult.Success -> BybitApiResult.Success(Unit)
             is BybitApiResult.ApiError -> {
                 if (levRes.retCode == RET_CODE_UNIFIED_FORBIDDEN ||
@@ -388,7 +410,7 @@ class BybitPrivateApiClient(
         qtyStepOverride: Double? = null,
         minOrderQtyOverride: Double? = null
     ): BybitApiResult<OpenPositionExecutionResult> = withContext(Dispatchers.IO) {
-        val creds = credentialsProvider.getCredentials()
+        val ctx = captureRequestContext()
             ?: return@withContext missingKeysResult()
 
         val riskSettings = riskSettingsProvider()
@@ -410,7 +432,7 @@ class BybitPrivateApiClient(
         }
 
         val slPrice = stopLossPrice!!
-        val setupResult = enforceIsolatedAndLeverage(symbol, leverage)
+        val setupResult = enforceIsolatedAndLeverageWithContext(symbol, leverage, ctx)
         if (setupResult !is BybitApiResult.Success) {
             return@withContext when (setupResult) {
                 is BybitApiResult.ApiError -> setupResult
@@ -441,9 +463,10 @@ class BybitPrivateApiClient(
 
         val side = if (direction == TradeDirection.LONG) "Buy" else "Sell"
         val hedgePositionIdx = hedgePositionIdxFor(direction.name)
+        val entryLinkId = generateOrderLinkId("ent")
         val (res, resolvedPositionIdx) = executePostWithPositionIdxTracking(
             path = "/v5/order/create",
-            creds = creds,
+            ctx = ctx,
             hedgePositionIdx = hedgePositionIdx
         ) { positionIdx ->
             JSONObject().apply {
@@ -459,6 +482,7 @@ class BybitPrivateApiClient(
                 }
                 put("tpslMode", "Full")
                 put("positionIdx", positionIdx)
+                put("orderLinkId", "${entryLinkId}_$positionIdx".take(36))
             }.toString()
         }
 
@@ -479,12 +503,12 @@ class BybitPrivateApiClient(
                     )
                 }
 
-                // Place separate reduceOnly Limit TP orders (opposite side, matching positionIdx)
+                // Place separate reduceOnly Limit TP orders (opposite side, matching positionIdx, unique orderLinkId)
                 val closeSide = if (direction == TradeDirection.LONG) "Sell" else "Buy"
                 var placedCount = 0
-                var firstError: String? = null
+                val failedLabels = mutableListOf<String>()
 
-                for (leg in multiTpPlan.legs) {
+                for ((index, leg) in multiTpPlan.legs.withIndex()) {
                     val tpBody = JSONObject().apply {
                         put("category", "linear")
                         put("symbol", symbol)
@@ -495,21 +519,26 @@ class BybitPrivateApiClient(
                         put("timeInForce", "GTC")
                         put("reduceOnly", true)
                         put("positionIdx", resolvedPositionIdx)
+                        put("orderLinkId", generateOrderLinkId("tp${index + 1}"))
                     }.toString()
 
                     val tpRes = executeSignedPost(
                         path = "/v5/order/create",
                         jsonBody = tpBody,
-                        creds = creds
+                        ctx = ctx
                     )
                     if (tpRes is BybitApiResult.Success) {
                         placedCount++
                     } else if (tpRes is BybitApiResult.ApiError) {
                         logPreOrderWarning("/v5/order/create (${leg.label})", tpRes.retCode, tpRes.message)
-                        if (firstError == null) {
-                            firstError = "${leg.label}: ${tpRes.message}"
-                        }
+                        failedLabels.add("${leg.label} (${tpRes.retCode ?: "err"})")
                     }
+                }
+
+                val warningSummary = if (failedLabels.isNotEmpty()) {
+                    "Failed ${failedLabels.joinToString(", ")}"
+                } else {
+                    null
                 }
 
                 BybitApiResult.Success(
@@ -519,7 +548,7 @@ class BybitPrivateApiClient(
                         plannedTpOrderCount = multiTpPlan.legs.size,
                         autoMultiTpActive = placedCount > 0,
                         executedQtyBase = executedQtyBase,
-                        tpWarning = firstError
+                        tpWarning = warningSummary
                     )
                 )
             }
@@ -535,7 +564,7 @@ class BybitPrivateApiClient(
      * POST /v5/order/cancel-all
      */
     suspend fun cancelAllOrders(symbol: String): BybitApiResult<Unit> = withContext(Dispatchers.IO) {
-        val creds = credentialsProvider.getCredentials()
+        val ctx = captureRequestContext()
             ?: return@withContext missingKeysResult()
 
         val body = JSONObject().apply {
@@ -543,7 +572,7 @@ class BybitPrivateApiClient(
             put("symbol", symbol.trim().uppercase(Locale.US))
         }.toString()
 
-        when (val res = executeSignedPost(path = "/v5/order/cancel-all", jsonBody = body, creds = creds)) {
+        when (val res = executeSignedPost(path = "/v5/order/cancel-all", jsonBody = body, ctx = ctx)) {
             is BybitApiResult.Success -> BybitApiResult.Success(Unit)
             is BybitApiResult.ApiError -> res
             is BybitApiResult.MissingApiKeys -> res
@@ -553,14 +582,14 @@ class BybitPrivateApiClient(
 
     /**
      * Reduce-only market close for partial close (25% / 50% / 75%) or full close (100%).
-     * POST /v5/order/create with reduceOnly = true.
+     * POST /v5/order/create with reduceOnly = true and unique orderLinkId.
      */
     suspend fun closePositionMarket(
         symbol: String,
         currentDirection: String,
         qtyBase: Double
     ): BybitApiResult<String> = withContext(Dispatchers.IO) {
-        val creds = credentialsProvider.getCredentials()
+        val ctx = captureRequestContext()
             ?: return@withContext missingKeysResult()
 
         if (qtyBase <= 0.0) {
@@ -569,9 +598,10 @@ class BybitPrivateApiClient(
 
         val closeSide = if (currentDirection.equals("LONG", ignoreCase = true)) "Sell" else "Buy"
         val hedgePositionIdx = hedgePositionIdxFor(currentDirection)
+        val closeLinkId = generateOrderLinkId("cls")
         val res = executePostWithPositionIdxFallback(
             path = "/v5/order/create",
-            creds = creds,
+            ctx = ctx,
             hedgePositionIdx = hedgePositionIdx
         ) { positionIdx ->
             JSONObject().apply {
@@ -584,6 +614,7 @@ class BybitPrivateApiClient(
                 put("reduceOnly", true)
                 put("closeOnTrigger", true)
                 put("positionIdx", positionIdx)
+                put("orderLinkId", "${closeLinkId}_$positionIdx".take(36))
             }.toString()
         }
 
@@ -608,7 +639,7 @@ class BybitPrivateApiClient(
         takeProfitPrice: Double? = null,
         direction: String? = null
     ): BybitApiResult<Unit> = withContext(Dispatchers.IO) {
-        val creds = credentialsProvider.getCredentials()
+        val ctx = captureRequestContext()
             ?: return@withContext missingKeysResult()
 
         if (stopLossPrice == null && takeProfitPrice == null) {
@@ -630,19 +661,19 @@ class BybitPrivateApiClient(
         val res = if (!direction.isNullOrBlank()) {
             executePostWithPositionIdxFallback(
                 path = "/v5/position/trading-stop",
-                creds = creds,
+                ctx = ctx,
                 hedgePositionIdx = hedgePositionIdxFor(direction),
                 acceptedRetCodes = accepted,
                 bodyBuilder = buildBody
             )
         } else {
-            val first = executeSignedPost("/v5/position/trading-stop", buildBody(0), creds, accepted)
+            val first = executeSignedPost("/v5/position/trading-stop", buildBody(0), ctx, accepted)
             if (first is BybitApiResult.ApiError && isPositionIdxMismatchError(first.retCode, first.message)) {
-                val tryLong = executeSignedPost("/v5/position/trading-stop", buildBody(1), creds, accepted)
+                val tryLong = executeSignedPost("/v5/position/trading-stop", buildBody(1), ctx, accepted)
                 if (tryLong is BybitApiResult.Success) {
                     tryLong
                 } else {
-                    executeSignedPost("/v5/position/trading-stop", buildBody(2), creds, accepted)
+                    executeSignedPost("/v5/position/trading-stop", buildBody(2), ctx, accepted)
                 }
             } else {
                 first
@@ -657,21 +688,16 @@ class BybitPrivateApiClient(
         }
     }
 
-    /**
-     * Sends request with positionIdx = 0 (One-Way Mode) first.
-     * If Bybit rejects with code 10001 ("position idx not match position mode"),
-     * automatically retries with Hedge Mode index (1 = LONG/Buy, 2 = SHORT/Sell).
-     */
     private fun executePostWithPositionIdxFallback(
         path: String,
-        creds: BybitCredentials,
+        ctx: RequestContext,
         hedgePositionIdx: Int,
         acceptedRetCodes: Set<Int> = setOf(0),
         bodyBuilder: (positionIdx: Int) -> String
     ): BybitApiResult<JSONObject> {
         return executePostWithPositionIdxTracking(
             path = path,
-            creds = creds,
+            ctx = ctx,
             hedgePositionIdx = hedgePositionIdx,
             acceptedRetCodes = acceptedRetCodes,
             bodyBuilder = bodyBuilder
@@ -680,7 +706,7 @@ class BybitPrivateApiClient(
 
     private fun executePostWithPositionIdxTracking(
         path: String,
-        creds: BybitCredentials,
+        ctx: RequestContext,
         hedgePositionIdx: Int,
         acceptedRetCodes: Set<Int> = setOf(0),
         bodyBuilder: (positionIdx: Int) -> String
@@ -688,7 +714,7 @@ class BybitPrivateApiClient(
         val oneWayResult = executeSignedPost(
             path = path,
             jsonBody = bodyBuilder(0),
-            creds = creds,
+            ctx = ctx,
             acceptedRetCodes = acceptedRetCodes
         )
         if (oneWayResult is BybitApiResult.ApiError &&
@@ -702,7 +728,7 @@ class BybitPrivateApiClient(
             val hedgeResult = executeSignedPost(
                 path = path,
                 jsonBody = bodyBuilder(hedgePositionIdx),
-                creds = creds,
+                ctx = ctx,
                 acceptedRetCodes = acceptedRetCodes
             )
             return hedgeResult to hedgePositionIdx
@@ -713,55 +739,95 @@ class BybitPrivateApiClient(
     private fun executeSignedGet(
         path: String,
         queryString: String,
-        creds: BybitCredentials
+        ctx: RequestContext,
+        allowTimeSyncRetry: Boolean = true
     ): BybitApiResult<JSONObject> {
-        val timestamp = System.currentTimeMillis().toString()
+        val timestamp = (System.currentTimeMillis() + serverTimeOffsetMs).toString()
         val signature = BybitV5Signer.signGet(
             timestampMs = timestamp,
-            apiKey = creds.apiKey,
-            apiSecret = creds.apiSecret,
+            apiKey = ctx.creds.apiKey,
+            apiSecret = ctx.creds.apiSecret,
             queryString = queryString
         )
 
-        val activeBaseUrl = resolveBaseUrl()
-        val url = if (queryString.isNotBlank()) "$activeBaseUrl$path?$queryString" else "$activeBaseUrl$path"
+        val url = if (queryString.isNotBlank()) "${ctx.baseUrl}$path?$queryString" else "${ctx.baseUrl}$path"
         val request = Request.Builder()
             .url(url)
             .get()
-            .header("X-BAPI-API-KEY", creds.apiKey)
+            .header("X-BAPI-API-KEY", ctx.creds.apiKey)
             .header("X-BAPI-TIMESTAMP", timestamp)
             .header("X-BAPI-RECV-WINDOW", BybitV5Signer.DEFAULT_RECV_WINDOW)
             .header("X-BAPI-SIGN", signature)
             .build()
 
-        return executeRequest(request, path = path, acceptedRetCodes = setOf(0))
+        val result = executeRequest(request, path = path, acceptedRetCodes = setOf(0))
+        if (allowTimeSyncRetry &&
+            result is BybitApiResult.ApiError &&
+            result.retCode == RET_CODE_INVALID_TIMESTAMP &&
+            syncServerTimeOffset(ctx.baseUrl)
+        ) {
+            return executeSignedGet(path, queryString, ctx, allowTimeSyncRetry = false)
+        }
+        return result
     }
 
     private fun executeSignedPost(
         path: String,
         jsonBody: String,
-        creds: BybitCredentials,
-        acceptedRetCodes: Set<Int> = setOf(0)
+        ctx: RequestContext,
+        acceptedRetCodes: Set<Int> = setOf(0),
+        allowTimeSyncRetry: Boolean = true
     ): BybitApiResult<JSONObject> {
-        val timestamp = System.currentTimeMillis().toString()
+        val timestamp = (System.currentTimeMillis() + serverTimeOffsetMs).toString()
         val signature = BybitV5Signer.signPost(
             timestampMs = timestamp,
-            apiKey = creds.apiKey,
-            apiSecret = creds.apiSecret,
+            apiKey = ctx.creds.apiKey,
+            apiSecret = ctx.creds.apiSecret,
             jsonBody = jsonBody
         )
 
-        val activeBaseUrl = resolveBaseUrl()
         val request = Request.Builder()
-            .url("$activeBaseUrl$path")
+            .url("${ctx.baseUrl}$path")
             .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
-            .header("X-BAPI-API-KEY", creds.apiKey)
+            .header("X-BAPI-API-KEY", ctx.creds.apiKey)
             .header("X-BAPI-TIMESTAMP", timestamp)
             .header("X-BAPI-RECV-WINDOW", BybitV5Signer.DEFAULT_RECV_WINDOW)
             .header("X-BAPI-SIGN", signature)
             .build()
 
-        return executeRequest(request, path = path, acceptedRetCodes = acceptedRetCodes)
+        val result = executeRequest(request, path = path, acceptedRetCodes = acceptedRetCodes)
+        if (allowTimeSyncRetry &&
+            result is BybitApiResult.ApiError &&
+            result.retCode == RET_CODE_INVALID_TIMESTAMP &&
+            syncServerTimeOffset(ctx.baseUrl)
+        ) {
+            return executeSignedPost(path, jsonBody, ctx, acceptedRetCodes, allowTimeSyncRetry = false)
+        }
+        return result
+    }
+
+    /**
+     * Queries public GET /v5/market/time to calibrate device clock drift on Bybit code 10002.
+     */
+    private fun syncServerTimeOffset(activeBaseUrl: String): Boolean {
+        return runCatching {
+            val req = Request.Builder()
+                .url("$activeBaseUrl/v5/market/time")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return false
+                val raw = resp.body?.string().orEmpty()
+                if (raw.isBlank()) return false
+                val json = JSONObject(raw)
+                val serverSec = json.optJSONObject("result")?.optString("timeSecond")?.toLongOrNull()
+                val serverTimeMs = json.optLong("time", 0L).takeIf { it > 0L }
+                    ?: serverSec?.times(1_000L)
+                    ?: return false
+                serverTimeOffsetMs = serverTimeMs - System.currentTimeMillis()
+                true
+            }
+        }.getOrDefault(false)
     }
 
     private fun executeRequest(
@@ -772,10 +838,24 @@ class BybitPrivateApiClient(
         return runCatching {
             httpClient.newCall(request).execute().use { response ->
                 val rawBody = response.body?.string().orEmpty()
+                if (response.code == 429) {
+                    return BybitApiResult.ApiError(
+                        retCode = 429,
+                        message = "Bybit Error [$path]: Rate limit exceeded (HTTP 429). Retry shortly.",
+                        endpoint = path
+                    )
+                }
                 if (!response.isSuccessful) {
                     return BybitApiResult.ApiError(
                         retCode = response.code,
                         message = "Bybit Error [$path]: HTTP ${response.code}",
+                        endpoint = path
+                    )
+                }
+                if (rawBody.isBlank()) {
+                    return BybitApiResult.ApiError(
+                        retCode = -1,
+                        message = "Bybit Error [$path]: Empty response body",
                         endpoint = path
                     )
                 }
@@ -809,11 +889,17 @@ class BybitPrivateApiClient(
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         const val RET_CODE_PARAM_ERROR = 10001
+        const val RET_CODE_INVALID_TIMESTAMP = 10002
         const val RET_CODE_UNIFIED_FORBIDDEN = 100028
         const val RET_CODE_POSITION_ZERO = 110017
         const val RET_CODE_MARGIN_MODE_NOT_MODIFIED = 110026
         const val RET_CODE_LEVERAGE_NOT_MODIFIED = 110043
         private const val RET_CODE_TRADING_STOP_NOT_MODIFIED = 34040
+
+        internal fun generateOrderLinkId(prefix: String): String {
+            val shortRand = UUID.randomUUID().toString().replace("-", "").take(8)
+            return "cftx_${prefix}_${System.currentTimeMillis()}_$shortRand".take(36)
+        }
 
         fun isPositionZeroError(retCode: Int?, message: String? = null): Boolean {
             if (retCode == RET_CODE_POSITION_ZERO) return true

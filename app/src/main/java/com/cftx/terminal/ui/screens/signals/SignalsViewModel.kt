@@ -48,6 +48,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class AccountBalanceSummary(
     val totalEquityUsdt: Double = 0.0,
@@ -107,6 +108,7 @@ data class SignalsUiState(
     val manualSlBasis: ManualSlBasis = ManualSlBasis.ATR,
     val manualTargetRr: Double = 2.0,
     val calculation: IsolatedFuturesCalculation? = null,
+    val isSubmittingOrder: Boolean = false,
     val actionBanner: String? = null,
     val actionBannerIsError: Boolean = false
 )
@@ -127,6 +129,7 @@ class SignalsViewModel(
 
     private val rejectedSignalKeys = mutableSetOf<String>()
     private var lastHandledSelectionNonce: Int = 0
+    private val orderSubmitLock = AtomicBoolean(false)
     private var rawWalletSnapshot = RawWalletSnapshot()
     private var cachedDemoClosedPositions: List<PositionEntity> = emptyList()
     private var cachedDemoOpenPositions: List<PositionEntity> = emptyList()
@@ -1094,98 +1097,110 @@ class SignalsViewModel(
             return
         }
 
+        // Strict double-tap / concurrent submit guard
+        if (!orderSubmitLock.compareAndSet(false, true)) return
+
         val activeMode = tradingModeStore.currentMode()
         val envTag = if (activeMode.isDemo) "Bybit Demo" else "Bybit Mainnet"
         _uiState.update {
             it.copy(
+                isSubmittingOrder = true,
                 actionBanner = "Submitting ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated) to $envTag…",
                 actionBannerIsError = false
             )
         }
 
         viewModelScope.launch {
-            val useMultiTp = riskSettingsStore.settings.value.autoMultiTpEnabled
-            val result = bybitPrivateApiClient.openIsolatedPositionWithMultiTp(
-                symbol = signal.symbol,
-                direction = signal.direction,
-                leverage = state.leverage,
-                qtyBase = calc.positionSizeBase,
-                entryPrice = signal.entryPrice,
-                stopLossPrice = signal.stopLossPrice,
-                takeProfitPrice = signal.takeProfitPrice,
-                tp1Price = signal.tp1Price,
-                tp2Price = signal.tp2Price,
-                tp3Price = signal.tp3Price,
-                autoMultiTp = useMultiTp,
-                equityUsdt = state.balance.totalEquityUsdt,
-                availableBalanceUsdt = state.balance.availableUsdt,
-                riskPercent = calc.effectiveRiskPercent
-            )
+            try {
+                val useMultiTp = riskSettingsStore.settings.value.autoMultiTpEnabled
+                val result = bybitPrivateApiClient.openIsolatedPositionWithMultiTp(
+                    symbol = signal.symbol,
+                    direction = signal.direction,
+                    leverage = state.leverage,
+                    qtyBase = calc.positionSizeBase,
+                    entryPrice = signal.entryPrice,
+                    stopLossPrice = signal.stopLossPrice,
+                    takeProfitPrice = signal.takeProfitPrice,
+                    tp1Price = signal.tp1Price,
+                    tp2Price = signal.tp2Price,
+                    tp3Price = signal.tp3Price,
+                    autoMultiTp = useMultiTp,
+                    equityUsdt = state.balance.totalEquityUsdt,
+                    availableBalanceUsdt = state.balance.availableUsdt,
+                    riskPercent = calc.effectiveRiskPercent
+                )
 
-            when (result) {
-                is BybitApiResult.Success -> {
-                    val exec = result.data
-                    val now = System.currentTimeMillis()
-                    val posEntity = PositionEntity(
-                        id = exec.orderId,
-                        symbol = signal.symbol,
-                        baseAsset = signal.baseAsset,
-                        direction = signal.direction.name,
-                        leverage = state.leverage,
-                        marginMode = "Isolated",
-                        entryPrice = state.liveTickers[signal.symbol]?.lastPrice ?: signal.entryPrice,
-                        sizeBase = exec.executedQtyBase.takeIf { it > 0.0 } ?: calc.positionSizeBase,
-                        marginUsdt = calc.requiredMarginUsdt,
-                        stopLossPrice = signal.stopLossPrice ?: 0.0,
-                        tp1Price = signal.tp1Price,
-                        tp2Price = signal.tp2Price,
-                        tp3Price = signal.tp3Price,
-                        liquidationPrice = calc.liquidationPrice,
-                        riskPercent = calc.effectiveRiskPercent,
-                        riskAmountUsdt = calc.riskAmountUsdt,
-                        riskRewardRatio = calc.riskRewardRatio,
-                        isOpen = true,
-                        openedAtMs = now,
-                        tradingMode = activeMode.storageValue,
-                        autoMultiTpActive = exec.autoMultiTpActive,
-                        initialSizeBase = exec.executedQtyBase.takeIf { it > 0.0 } ?: calc.positionSizeBase
-                    )
-                    tradeJournalDao.upsertPosition(posEntity)
-                    if (!signal.isManual) {
-                        signalInboxStore.markExecuted(signal.symbol, signal.direction.name, now)
-                    }
-                    val modeSuffix = if (activeMode.isDemo) " [DEMO]" else ""
-                    val tpSuffix = when {
-                        exec.autoMultiTpActive -> " • Auto TP (${exec.placedTpOrderCount}/${exec.plannedTpOrderCount} Limit)"
-                        exec.tpWarning != null -> " • TP warning: ${exec.tpWarning}"
-                        else -> ""
-                    }
-                    _uiState.update {
-                        it.copy(
-                            actionBanner = "Order Executed$modeSuffix: ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated)$tpSuffix • ID ${exec.orderId.take(10)}",
-                            actionBannerIsError = false
+                when (result) {
+                    is BybitApiResult.Success -> {
+                        val exec = result.data
+                        val now = System.currentTimeMillis()
+                        val posEntity = PositionEntity(
+                            id = exec.orderId,
+                            symbol = signal.symbol,
+                            baseAsset = signal.baseAsset,
+                            direction = signal.direction.name,
+                            leverage = state.leverage,
+                            marginMode = "Isolated",
+                            entryPrice = state.liveTickers[signal.symbol]?.lastPrice ?: signal.entryPrice,
+                            sizeBase = exec.executedQtyBase.takeIf { it > 0.0 } ?: calc.positionSizeBase,
+                            marginUsdt = calc.requiredMarginUsdt,
+                            stopLossPrice = signal.stopLossPrice ?: 0.0,
+                            tp1Price = signal.tp1Price,
+                            tp2Price = signal.tp2Price,
+                            tp3Price = signal.tp3Price,
+                            liquidationPrice = calc.liquidationPrice,
+                            riskPercent = calc.effectiveRiskPercent,
+                            riskAmountUsdt = calc.riskAmountUsdt,
+                            riskRewardRatio = calc.riskRewardRatio,
+                            isOpen = true,
+                            openedAtMs = now,
+                            tradingMode = activeMode.storageValue,
+                            autoMultiTpActive = exec.autoMultiTpActive,
+                            initialSizeBase = exec.executedQtyBase.takeIf { it > 0.0 } ?: calc.positionSizeBase
                         )
+                        tradeJournalDao.upsertPosition(posEntity)
+                        if (!signal.isManual) {
+                            signalInboxStore.markExecuted(signal.symbol, signal.direction.name, now)
+                        }
+                        val modeSuffix = if (activeMode.isDemo) " [DEMO]" else ""
+                        val hasPartialTpFailure = exec.tpWarning != null
+                        val tpSuffix = when {
+                            hasPartialTpFailure ->
+                                " • ⚠ TP (${exec.placedTpOrderCount}/${exec.plannedTpOrderCount}): ${exec.tpWarning} (SL active)"
+                            exec.autoMultiTpActive ->
+                                " • Auto TP (${exec.placedTpOrderCount}/${exec.plannedTpOrderCount} Limit)"
+                            else -> ""
+                        }
+                        _uiState.update {
+                            it.copy(
+                                actionBanner = "Order Executed$modeSuffix: ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated)$tpSuffix • ID ${exec.orderId.take(10)}",
+                                actionBannerIsError = hasPartialTpFailure
+                            )
+                        }
+                        refreshWalletBalance()
                     }
-                    refreshWalletBalance()
-                }
-                is BybitApiResult.MissingApiKeys -> {
-                    _uiState.update {
-                        it.copy(actionBanner = result.message, actionBannerIsError = true)
+                    is BybitApiResult.MissingApiKeys -> {
+                        _uiState.update {
+                            it.copy(actionBanner = result.message, actionBannerIsError = true)
+                        }
+                    }
+                    is BybitApiResult.SafetyBlocked -> {
+                        _uiState.update {
+                            it.copy(actionBanner = result.reason, actionBannerIsError = true)
+                        }
+                    }
+                    is BybitApiResult.ApiError -> {
+                        _uiState.update {
+                            it.copy(
+                                actionBanner = result.message,
+                                actionBannerIsError = true
+                            )
+                        }
                     }
                 }
-                is BybitApiResult.SafetyBlocked -> {
-                    _uiState.update {
-                        it.copy(actionBanner = result.reason, actionBannerIsError = true)
-                    }
-                }
-                is BybitApiResult.ApiError -> {
-                    _uiState.update {
-                        it.copy(
-                            actionBanner = result.message,
-                            actionBannerIsError = true
-                        )
-                    }
-                }
+            } finally {
+                orderSubmitLock.set(false)
+                _uiState.update { it.copy(isSubmittingOrder = false) }
             }
         }
     }
@@ -1255,37 +1270,49 @@ class SignalsViewModel(
             return
         }
 
+        if (!orderSubmitLock.compareAndSet(false, true)) return
+
+        val envTag = if (tradingModeStore.currentMode().isDemo) "Bybit Demo" else "Bybit Mainnet"
         viewModelScope.launch {
             _uiState.update {
-                it.copy(actionBanner = "Executing $label on Bybit Mainnet…", actionBannerIsError = false)
+                it.copy(
+                    isSubmittingOrder = true,
+                    actionBanner = "Executing $label on $envTag…",
+                    actionBannerIsError = false
+                )
             }
-            when (val posRes = bybitPrivateApiClient.getOpenPositions()) {
-                is BybitApiResult.Success -> {
-                    if (posRes.data.isEmpty()) {
-                        _uiState.update {
-                            it.copy(
-                                actionBanner = "$label: No open Bybit Mainnet positions.",
-                                actionBannerIsError = false
-                            )
-                        }
-                    } else {
-                        val summary = action(posRes.data)
-                        _uiState.update {
-                            it.copy(actionBanner = summary, actionBannerIsError = false)
+            try {
+                when (val posRes = bybitPrivateApiClient.getOpenPositions()) {
+                    is BybitApiResult.Success -> {
+                        if (posRes.data.isEmpty()) {
+                            _uiState.update {
+                                it.copy(
+                                    actionBanner = "$label: No open $envTag positions.",
+                                    actionBannerIsError = false
+                                )
+                            }
+                        } else {
+                            val summary = action(posRes.data)
+                            _uiState.update {
+                                it.copy(actionBanner = summary, actionBannerIsError = false)
+                            }
                         }
                     }
-                }
-                is BybitApiResult.MissingApiKeys -> {
-                    _uiState.update { it.copy(actionBanner = posRes.message, actionBannerIsError = true) }
-                }
-                is BybitApiResult.ApiError -> {
-                    _uiState.update {
-                        it.copy(actionBanner = "$label failed: ${posRes.message}", actionBannerIsError = true)
+                    is BybitApiResult.MissingApiKeys -> {
+                        _uiState.update { it.copy(actionBanner = posRes.message, actionBannerIsError = true) }
+                    }
+                    is BybitApiResult.ApiError -> {
+                        _uiState.update {
+                            it.copy(actionBanner = "$label failed: ${posRes.message}", actionBannerIsError = true)
+                        }
+                    }
+                    is BybitApiResult.SafetyBlocked -> {
+                        _uiState.update { it.copy(actionBanner = posRes.reason, actionBannerIsError = true) }
                     }
                 }
-                is BybitApiResult.SafetyBlocked -> {
-                    _uiState.update { it.copy(actionBanner = posRes.reason, actionBannerIsError = true) }
-                }
+            } finally {
+                orderSubmitLock.set(false)
+                _uiState.update { it.copy(isSubmittingOrder = false) }
             }
         }
     }

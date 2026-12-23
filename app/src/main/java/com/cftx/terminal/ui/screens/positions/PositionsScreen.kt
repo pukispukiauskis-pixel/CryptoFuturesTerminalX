@@ -139,6 +139,7 @@ fun PositionsScreen(
                 position = position,
                 livePrice = uiState.livePrice,
                 unrealizedPnlUsdt = uiState.unrealizedPnlUsdt,
+                isMutating = uiState.isMutatingPosition,
                 onMoveSlToBreakeven = viewModel::moveSlToBreakeven,
                 onPartialCloseOrEdit = viewModel::openPartialEditDialog,
                 onClosePosition100 = viewModel::requestClosePosition100
@@ -652,6 +653,7 @@ private fun ActivePositionControlCard(
     position: PositionEntity,
     livePrice: Double?,
     unrealizedPnlUsdt: Double,
+    isMutating: Boolean,
     onMoveSlToBreakeven: () -> Unit,
     onPartialCloseOrEdit: () -> Unit,
     onClosePosition100: () -> Unit
@@ -802,6 +804,7 @@ private fun ActivePositionControlCard(
         ) {
             OutlinedButton(
                 onClick = onMoveSlToBreakeven,
+                enabled = !isMutating,
                 modifier = Modifier
                     .weight(1f)
                     .height(44.dp),
@@ -827,6 +830,7 @@ private fun ActivePositionControlCard(
 
             Button(
                 onClick = onPartialCloseOrEdit,
+                enabled = !isMutating,
                 modifier = Modifier
                     .weight(1f)
                     .height(44.dp),
@@ -848,6 +852,7 @@ private fun ActivePositionControlCard(
         // Full-width Red CLOSE POSITION (100%) Button
         Button(
             onClick = onClosePosition100,
+            enabled = !isMutating,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(46.dp),
@@ -855,7 +860,7 @@ private fun ActivePositionControlCard(
             colors = ButtonDefaults.buttonColors(containerColor = CftxColors.ShortRed)
         ) {
             Text(
-                text = "CLOSE POSITION (100%)",
+                text = if (isMutating) "PROCESSING..." else "CLOSE POSITION (100%)",
                 color = CftxColors.TextPrimary,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.ExtraBold,

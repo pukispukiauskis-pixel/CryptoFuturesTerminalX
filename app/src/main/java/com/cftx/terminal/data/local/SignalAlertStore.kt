@@ -59,6 +59,7 @@ class SignalAlertStore(context: Context) {
         _backgroundAlertsEnabled.value = enabled
     }
 
+    @Synchronized
     fun shouldNotify(
         symbol: String,
         direction: String,
@@ -72,6 +73,7 @@ class SignalAlertStore(context: Context) {
         )
     }
 
+    @Synchronized
     fun recordNotified(
         symbol: String,
         direction: String,

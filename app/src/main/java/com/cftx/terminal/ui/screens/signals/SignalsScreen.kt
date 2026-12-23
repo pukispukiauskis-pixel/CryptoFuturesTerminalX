@@ -235,6 +235,7 @@ fun SignalsScreen(
                 manualSlBasis = uiState.manualSlBasis,
                 manualTargetRr = uiState.manualTargetRr,
                 calculation = calculation,
+                isSubmittingOrder = uiState.isSubmittingOrder,
                 onLeverageChange = viewModel::onLeverageChanged,
                 onCycleRiskPercent = viewModel::cycleRiskPercent,
                 onSelectRiskPercent = viewModel::setRiskPercent,
@@ -914,6 +915,7 @@ private fun SniperSignalCard(
     manualSlBasis: ManualSlBasis,
     manualTargetRr: Double,
     calculation: IsolatedFuturesCalculation,
+    isSubmittingOrder: Boolean,
     onLeverageChange: (Int) -> Unit,
     onCycleRiskPercent: () -> Unit,
     onSelectRiskPercent: (Double) -> Unit,
@@ -1742,7 +1744,7 @@ private fun SniperSignalCard(
 
             Button(
                 onClick = onConfirm,
-                enabled = calculation.canConfirm,
+                enabled = calculation.canConfirm && !isSubmittingOrder,
                 modifier = Modifier
                     .weight(1.25f)
                     .height(48.dp),
@@ -1757,7 +1759,7 @@ private fun SniperSignalCard(
             ) {
                 val demoSuffix = if (tradingMode.isDemo) " (DEMO)" else ""
                 Text(
-                    text = "CONFIRM ${signal.direction.name} (${leverage}X)$demoSuffix",
+                    text = if (isSubmittingOrder) "SUBMITTING..." else "CONFIRM ${signal.direction.name} (${leverage}X)$demoSuffix",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 0.4.sp,

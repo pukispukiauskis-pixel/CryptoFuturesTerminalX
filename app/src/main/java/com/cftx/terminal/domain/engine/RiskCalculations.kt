@@ -246,15 +246,22 @@ object RiskCalculations {
         val hasMargin = requiredMargin > 0.0 && requiredMargin <= input.availableBalanceUsdt
 
         val minQty = input.minOrderQtyOverride ?: minOrderQtyForSymbol(input.symbol)
-        val meetsMinNotional = notional >= input.minNotionalUsdt
-        val meetsMinQty = minQty <= 0.0 || qtyBase >= minQty
+        val effectiveQtyForExchangeCheck = if (input.symbol.isNotBlank() && qtyBase > 0.0) {
+            val step = MultiTpPlanner.qtyStepForSymbol(input.symbol)
+            if (step > 0.0) kotlin.math.floor((qtyBase + 1e-12) / step) * step else qtyBase
+        } else {
+            qtyBase
+        }
+        val effectiveNotionalForExchangeCheck = effectiveQtyForExchangeCheck * input.entryPrice
+        val meetsMinNotional = effectiveNotionalForExchangeCheck >= input.minNotionalUsdt
+        val meetsMinQty = minQty <= 0.0 || effectiveQtyForExchangeCheck >= minQty - 1e-12
         val meetsMinimums = meetsMinNotional && meetsMinQty
         val baseAsset = input.symbol.removeSuffix("USDT").ifBlank { "units" }
         val minWarning = when {
-            !meetsMinNotional ->
-                "Below Bybit min notional ($${"%.2f".format(Locale.US, input.minNotionalUsdt)} USDT required)"
             !meetsMinQty ->
                 "Below Bybit min order qty ($minQty $baseAsset required)"
+            !meetsMinNotional ->
+                "Below Bybit min notional ($${"%.2f".format(Locale.US, input.minNotionalUsdt)} USDT required after qtyStep rounding)"
             else -> null
         }
 
