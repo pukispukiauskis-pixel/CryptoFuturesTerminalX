@@ -534,7 +534,7 @@ fun SettingsScreen(
                 StrategyFilterMode.entries.forEach { mode ->
                     val selected = risk.strategyMode == mode
                     val desc = if (mode == StrategyFilterMode.STRICT) {
-                        "4h EMA200 + ADX>20\n1h EMA50 • R:R ≥ 1:2"
+                        "4h EMA200 + ADX>18\n1h EMA50 • R:R ≥ 1:2"
                     } else {
                         "1h EMA100 + ADX>15\n15m EMA21 • R:R ≥ 1:1.5"
                     }

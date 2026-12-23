@@ -55,8 +55,9 @@ data class PairScanResult(
 /**
  * Internal "Trend + Pullback" Strategy Engine operating on Bybit V5 linear klines.
  * Supports two modes:
- * - STRICT:   4h EMA(200) + ADX(14) > 20, 1h EMA(50) pullback, RSI 40-50/50-60, R:R >= 1:2.0
- * - BALANCED: 1h EMA(100) + ADX(14) > 15, 15m EMA(21) pullback, RSI 35-65, R:R >= 1:1.5
+ * - STRICT (v2): 4h EMA(200) + ADX(14) > 18, 1h EMA(50) pullback (+0.8/-1.5 ATR over last 3 candles),
+ *                2-step RSI(14) cooldown (prev/prev2 <= 52 LONG / >= 48 SHORT & bounce < 62 / > 38), R:R >= 1:2.0
+ * - BALANCED:    1h EMA(100) + ADX(14) > 15, 15m EMA(21) pullback, RSI 35-65, R:R >= 1:1.5
  */
 class StrategyEngine {
 
@@ -169,8 +170,11 @@ class StrategyEngine {
 
         val signalCandle = entryCandles.last()
         val prevCandle = entryCandles[entryCandles.lastIndex - 1]
+        val prev2Candle = entryCandles[entryCandles.lastIndex - 2]
         val entryEma = entryEmaSeries.last()
         val entryRsi = entryRsiSeries.last()
+        val prevRsi = entryRsiSeries[entryRsiSeries.lastIndex - 1]
+        val prev2Rsi = entryRsiSeries[entryRsiSeries.lastIndex - 2]
         val entryAtr = entryAtrSeries.last()
 
         if (entryEma.isNaN() || entryRsi.isNaN() || entryAtr.isNaN() || entryAtr <= 0.0) {
@@ -211,21 +215,22 @@ class StrategyEngine {
 
         val upperMult = if (mode == StrategyFilterMode.STRICT) PULLBACK_UPPER_ATR_MULT else BALANCED_PULLBACK_UPPER_ATR_MULT
         val lowerMult = PULLBACK_LOWER_ATR_MULT
+        val pullbackCandles = if (mode == StrategyFilterMode.STRICT) {
+            listOf(signalCandle, prevCandle, prev2Candle)
+        } else {
+            listOf(signalCandle, prevCandle)
+        }
 
         val touchedEmaZone = when (direction) {
             TradeDirection.LONG -> {
                 val upper = entryEma + (upperMult * entryAtr)
                 val lower = entryEma - (lowerMult * entryAtr)
-                val currTouch = signalCandle.low <= upper && signalCandle.low >= lower
-                val prevTouch = prevCandle.low <= upper && prevCandle.low >= lower
-                currTouch || prevTouch
+                pullbackCandles.any { it.low <= upper && it.low >= lower }
             }
             TradeDirection.SHORT -> {
                 val lower = entryEma - (upperMult * entryAtr)
                 val upper = entryEma + (lowerMult * entryAtr)
-                val currTouch = signalCandle.high >= lower && signalCandle.high <= upper
-                val prevTouch = prevCandle.high >= lower && prevCandle.high <= upper
-                currTouch || prevTouch
+                pullbackCandles.any { it.high >= lower && it.high <= upper }
             }
         }
 
@@ -248,15 +253,27 @@ class StrategyEngine {
 
         val rsiInZone = when (mode) {
             StrategyFilterMode.STRICT -> when (direction) {
-                TradeDirection.LONG -> entryRsi in LONG_RSI_MIN..LONG_RSI_MAX
-                TradeDirection.SHORT -> entryRsi in SHORT_RSI_MIN..SHORT_RSI_MAX
+                TradeDirection.LONG -> {
+                    val pullbackCooled = (!prevRsi.isNaN() && prevRsi <= STRICT_LONG_PULLBACK_RSI_MAX) ||
+                        (!prev2Rsi.isNaN() && prev2Rsi <= STRICT_LONG_PULLBACK_RSI_MAX)
+                    pullbackCooled && entryRsi < STRICT_LONG_BOUNCE_RSI_MAX
+                }
+                TradeDirection.SHORT -> {
+                    val pullbackWarmed = (!prevRsi.isNaN() && prevRsi >= STRICT_SHORT_PULLBACK_RSI_MIN) ||
+                        (!prev2Rsi.isNaN() && prev2Rsi >= STRICT_SHORT_PULLBACK_RSI_MIN)
+                    pullbackWarmed && entryRsi > STRICT_SHORT_BOUNCE_RSI_MIN
+                }
             }
             StrategyFilterMode.BALANCED -> entryRsi in BALANCED_RSI_MIN..BALANCED_RSI_MAX
         }
 
         if (!rsiInZone) {
             val expectedBand = when (mode) {
-                StrategyFilterMode.STRICT -> if (direction == TradeDirection.LONG) "40–50" else "50–60"
+                StrategyFilterMode.STRICT -> if (direction == TradeDirection.LONG) {
+                    "pullback ≤ 52 & bounce < 62"
+                } else {
+                    "pullback ≥ 48 & bounce > 38"
+                }
                 StrategyFilterMode.BALANCED -> "35–65"
             }
             return PairScanResult(
@@ -420,7 +437,7 @@ class StrategyEngine {
         const val EMA_4H_PERIOD = 200
         const val INDICATOR_PERIOD = 14
         const val MIN_1H_CANDLES = 60
-        const val MIN_ADX_TREND = 20.0
+        const val MIN_ADX_TREND = 18.0
 
         const val BALANCED_TREND_EMA_PERIOD = 100
         const val BALANCED_ENTRY_EMA_PERIOD = 21
@@ -433,12 +450,14 @@ class StrategyEngine {
         const val BALANCED_TP2_RR = 2.0
         const val BALANCED_TP3_RR = 3.0
 
-        const val LONG_RSI_MIN = 40.0
-        const val LONG_RSI_MAX = 50.0
-        const val SHORT_RSI_MIN = 50.0
-        const val SHORT_RSI_MAX = 60.0
+        // Strict v2 two-step RSI(14) thresholds:
+        // pullback candle (prev or prev2) cools down, bounce candle is not overbought/oversold
+        const val STRICT_LONG_PULLBACK_RSI_MAX = 52.0
+        const val STRICT_LONG_BOUNCE_RSI_MAX = 62.0
+        const val STRICT_SHORT_PULLBACK_RSI_MIN = 48.0
+        const val STRICT_SHORT_BOUNCE_RSI_MIN = 38.0
 
-        const val PULLBACK_UPPER_ATR_MULT = 0.5
+        const val PULLBACK_UPPER_ATR_MULT = 0.8
         const val PULLBACK_LOWER_ATR_MULT = 1.5
 
         const val SL_ATR_MULT = 1.5

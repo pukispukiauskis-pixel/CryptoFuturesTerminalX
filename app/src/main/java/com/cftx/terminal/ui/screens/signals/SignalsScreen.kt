@@ -575,7 +575,7 @@ private fun ScanningMainnetCard(
         } else {
             Spacer(modifier = Modifier.height(12.dp))
             val filterDescription = if (strategyMode == StrategyFilterMode.STRICT) {
-                "Strict filter active: 4h EMA(200) + ADX(14) > 20, 1h EMA(50) pullback, R:R ≥ 1:2.0. Tap any coin above for Manual Trade."
+                "Strict filter active: 4h EMA(200) + ADX(14) > 18, 1h EMA(50) pullback (+0.8/-1.5 ATR, 3 bars), 2-step RSI, R:R ≥ 1:2.0. Tap any coin above for Manual Trade."
             } else {
                 "Balanced filter active: 1h EMA(100) + ADX(14) > 15, 15m EMA(21) pullback, RSI 35–65, R:R ≥ 1:1.5. Tap any coin above for Manual Trade."
             }

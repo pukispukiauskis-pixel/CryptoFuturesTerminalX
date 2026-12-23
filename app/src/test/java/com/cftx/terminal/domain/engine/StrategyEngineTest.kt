@@ -88,8 +88,8 @@ class StrategyEngineTest {
         )
 
         assertEquals(TrendBias.BULLISH, result.trend4h)
-        assertTrue("4h ADX should be > 20, was ${result.adx4h}", result.adx4h > 20.0)
-        assertTrue("1h RSI should be in 40..50, was ${result.rsi14_1h}", result.rsi14_1h in 40.0..50.0)
+        assertTrue("4h ADX should be > 18, was ${result.adx4h}", result.adx4h > 18.0)
+        assertTrue("1h bounce RSI should be < 62, was ${result.rsi14_1h}", result.rsi14_1h < 62.0)
 
         val signal = result.signal
         assertNotNull("Expected valid LONG signal, statusNote=${result.statusNote}", signal)
@@ -117,8 +117,8 @@ class StrategyEngineTest {
         )
 
         assertEquals(TrendBias.BEARISH, result.trend4h)
-        assertTrue("4h ADX should be > 20, was ${result.adx4h}", result.adx4h > 20.0)
-        assertTrue("1h RSI should be in 50..60, was ${result.rsi14_1h}", result.rsi14_1h in 50.0..60.0)
+        assertTrue("4h ADX should be > 18, was ${result.adx4h}", result.adx4h > 18.0)
+        assertTrue("1h bounce RSI should be > 38, was ${result.rsi14_1h}", result.rsi14_1h > 38.0)
 
         val signal = result.signal
         assertNotNull("Expected valid SHORT signal, statusNote=${result.statusNote}", signal)
@@ -156,6 +156,95 @@ class StrategyEngineTest {
 
         assertEquals(TrendBias.NEUTRAL, result.trend4h)
         assertNull(result.signal)
+    }
+
+    @Test
+    fun evaluatePair_strictV2_longBounceRsiBetween50And62AfterCooldownAnd3BarTouch_generatesSignal() {
+        val candles4h = buildTrendingCandles(count = 230, startPrice = 60_000.0, step = 140.0)
+        val candles1h = buildStrictV2Long3BarConsolidationSeries()
+
+        val rsiSeries = StrategyEngine.calculateRsi(candles1h.map { it.close }, 14)
+        val prevRsi = rsiSeries[rsiSeries.lastIndex - 1]
+        val prev2Rsi = rsiSeries[rsiSeries.lastIndex - 2]
+        val bounceRsi = rsiSeries.last()
+
+        assertTrue(
+            "Expected pullback cooldown (prev=$prevRsi or prev2=$prev2Rsi <= 52)",
+            prevRsi <= 52.0 || prev2Rsi <= 52.0
+        )
+        assertTrue(
+            "Expected realistic bounce RSI in (50..62), was $bounceRsi",
+            bounceRsi > 50.0 && bounceRsi < 62.0
+        )
+
+        val result = engine.evaluatePair(
+            symbol = "BTCUSDT",
+            candles1h = candles1h,
+            candles4h = candles4h,
+            leverage = 5
+        )
+
+        assertNotNull("Strict v2 should trigger on healthy bounce with RSI=$bounceRsi, note=${result.statusNote}", result.signal)
+        assertEquals(TradeDirection.LONG, result.signal!!.direction)
+    }
+
+    @Test
+    fun evaluatePair_strictV2_overboughtBounceAbove62_rejectsLongSignal() {
+        val candles4h = buildTrendingCandles(count = 230, startPrice = 60_000.0, step = 140.0)
+        val baseSeries = buildLongPullback1hSeries().dropLast(1).toMutableList()
+        val last = baseSeries.last()
+        val ema50 = StrategyEngine.calculateEma(baseSeries.map { it.close }, 50).last()
+        // Huge spike candle pushing RSI well above 62 -> must be rejected as overbought
+        baseSeries.add(
+            Candle(
+                openTimeMs = last.openTimeMs + 3_600_000L,
+                open = ema50,
+                high = ema50 + 4_500.0,
+                low = ema50 - 20.0,
+                close = ema50 + 4_200.0,
+                volume = 5_000.0
+            )
+        )
+
+        val result = engine.evaluatePair(
+            symbol = "BTCUSDT",
+            candles1h = baseSeries,
+            candles4h = candles4h,
+            leverage = 5
+        )
+
+        assertTrue("Expected bounce RSI >= 62, got ${result.rsi14_1h}", result.rsi14_1h >= 62.0)
+        assertNull("Overbought bounce candle must be rejected", result.signal)
+    }
+
+    @Test
+    fun evaluatePair_strictV2_shortBounceRsiBetween38And50AfterWarmup_generatesSignal() {
+        val candles4h = buildTrendingCandles(count = 230, startPrice = 6_000.0, step = -12.0)
+        val candles1h = buildStrictV2ShortSeries()
+
+        val rsiSeries = StrategyEngine.calculateRsi(candles1h.map { it.close }, 14)
+        val prevRsi = rsiSeries[rsiSeries.lastIndex - 1]
+        val prev2Rsi = rsiSeries[rsiSeries.lastIndex - 2]
+        val bounceRsi = rsiSeries.last()
+
+        assertTrue(
+            "Expected SHORT pullback warmup (prev=$prevRsi or prev2=$prev2Rsi >= 48)",
+            prevRsi >= 48.0 || prev2Rsi >= 48.0
+        )
+        assertTrue(
+            "Expected realistic bearish rejection RSI in (38..50), was $bounceRsi",
+            bounceRsi > 38.0 && bounceRsi < 50.0
+        )
+
+        val result = engine.evaluatePair(
+            symbol = "ETHUSDT",
+            candles1h = candles1h,
+            candles4h = candles4h,
+            leverage = 5
+        )
+
+        assertNotNull("Strict v2 should trigger on healthy SHORT rejection with RSI=$bounceRsi, note=${result.statusNote}", result.signal)
+        assertEquals(TradeDirection.SHORT, result.signal!!.direction)
     }
 
     @Test
@@ -361,6 +450,78 @@ class StrategyEngineTest {
         val rejectClose = currentEma50 - 12.0
         val rejectLow = rejectClose - 7.0
         list.add(Candle(time, rejectOpen, rejectHigh, rejectLow, rejectClose, 2_400.0))
+        return list
+    }
+
+    /**
+     * Strict v2 scenario: prev2 touches EMA(50) within +0.8*ATR and cools RSI <= 52,
+     * prev prints a small consolidation bar above EMA(50), and curr prints a strong bullish bounce
+     * pushing RSI into 50..62 (which old Strict rejected, while Strict v2 accepts).
+     */
+    private fun buildStrictV2Long3BarConsolidationSeries(): List<Candle> {
+        val list = buildLongPullback1hSeries().dropLast(1).toMutableList()
+        val ema50 = StrategyEngine.calculateEma(list.map { it.close }, 50).last()
+        val atr14 = StrategyEngine.calculateAtr(list, 14).last()
+        var time = list.last().openTimeMs + 3_600_000L
+
+        // prev2: touches upper pullback band (ema50 + 0.65 * ATR, inside +0.8 * ATR) with RSI <= 52
+        val touchClose = ema50 + 0.70 * atr14
+        list.add(
+            Candle(
+                openTimeMs = time,
+                open = touchClose + 60.0,
+                high = touchClose + 110.0,
+                low = ema50 + 0.65 * atr14,
+                close = touchClose,
+                volume = 1_300.0
+            )
+        )
+        time += 3_600_000L
+
+        // prev: inside/consolidation bar NOT touching EMA(50) band
+        val consOpen = ema50 + 1.1 * atr14
+        val consClose = ema50 + 1.2 * atr14
+        list.add(
+            Candle(
+                openTimeMs = time,
+                open = consOpen,
+                high = consClose + 80.0,
+                low = consOpen - 20.0,
+                close = consClose,
+                volume = 1_100.0
+            )
+        )
+        time += 3_600_000L
+
+        // curr: strong bullish bounce closing above EMA(50), pushing RSI into ~51..59
+        val bounceOpen = consClose
+        val bounceClose = consClose + 520.0
+        list.add(
+            Candle(
+                openTimeMs = time,
+                open = bounceOpen,
+                high = bounceClose + 120.0,
+                low = bounceOpen - 30.0,
+                close = bounceClose,
+                volume = 2_100.0
+            )
+        )
+        return list
+    }
+
+    /**
+     * Strict v2 SHORT scenario: rally warms RSI >= 48 near EMA(50), followed by a crisp
+     * bearish rejection closing below EMA(50) with bounce RSI in (38..50).
+     */
+    private fun buildStrictV2ShortSeries(): List<Candle> {
+        val list = buildShortPullback1hSeries().dropLast(1).toMutableList()
+        val ema50 = StrategyEngine.calculateEma(list.map { it.close }, 50).last()
+        val time = list.last().openTimeMs + 3_600_000L
+        val rejectOpen = ema50 + 1.0
+        val rejectHigh = ema50 + 8.0
+        val rejectClose = ema50 - 55.0
+        val rejectLow = rejectClose - 6.0
+        list.add(Candle(time, rejectOpen, rejectHigh, rejectLow, rejectClose, 2_600.0))
         return list
     }
 }
