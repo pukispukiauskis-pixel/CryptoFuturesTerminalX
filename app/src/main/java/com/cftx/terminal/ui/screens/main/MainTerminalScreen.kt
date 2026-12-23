@@ -137,7 +137,8 @@ fun MainTerminalScreen(
                             bybitMarketClient = viewModel.bybitMarketClient,
                             bybitPrivateApiClient = viewModel.bybitPrivateApiClient,
                             tradeJournalDao = viewModel.tradeJournalDao,
-                            tradingModeStore = viewModel.tradingModeStore
+                            tradingModeStore = viewModel.tradingModeStore,
+                            riskSettingsStore = viewModel.riskSettingsStore
                         )
                     )
                     PositionsScreen(

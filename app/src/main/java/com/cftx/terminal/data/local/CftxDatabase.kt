@@ -12,7 +12,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TradeJournalEntity::class,
         PositionEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class CftxDatabase : RoomDatabase() {
@@ -38,6 +38,14 @@ abstract class CftxDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE positions ADD COLUMN initialSizeBase REAL NOT NULL DEFAULT 0.0"
+                )
+            }
+        }
+
         @Volatile
         private var instance: CftxDatabase? = null
 
@@ -48,7 +56,7 @@ abstract class CftxDatabase : RoomDatabase() {
                     CftxDatabase::class.java,
                     DB_NAME
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { instance = it }
             }

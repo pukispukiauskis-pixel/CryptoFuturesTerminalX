@@ -55,5 +55,6 @@ data class PositionEntity(
     val journalTagsCsv: String = "",
     val journalNote: String = "",
     val tradingMode: String = "LIVE",
-    val autoMultiTpActive: Boolean = false
+    val autoMultiTpActive: Boolean = false,
+    val initialSizeBase: Double = 0.0
 )

@@ -73,6 +73,8 @@ class StrategyEngine {
         riskPercent: Double = 1.0,
         leverage: Int = 10,
         minRiskReward: Double = MIN_PRIMARY_RR,
+        btcTrendBias: TrendBias? = null,
+        enforceBtcAlignment: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
     ): PairScanResult {
         return evaluatePairWithMode(
@@ -85,6 +87,8 @@ class StrategyEngine {
             riskPercent = riskPercent,
             leverage = leverage,
             minRiskRewardOverride = minRiskReward,
+            btcTrendBias = btcTrendBias,
+            enforceBtcAlignment = enforceBtcAlignment,
             nowMs = nowMs
         )
     }
@@ -102,6 +106,8 @@ class StrategyEngine {
         riskPercent: Double = 1.0,
         leverage: Int = 10,
         minRiskRewardOverride: Double? = null,
+        btcTrendBias: TrendBias? = null,
+        enforceBtcAlignment: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
     ): PairScanResult {
         val baseAsset = symbol.removeSuffix("USDT")
@@ -213,6 +219,24 @@ class StrategyEngine {
 
         val direction = if (trendBias == TrendBias.BULLISH) TradeDirection.LONG else TradeDirection.SHORT
 
+        // Optional BTC Trend Alignment Filter for altcoins (never blocks BTCUSDT itself)
+        if (enforceBtcAlignment && !isAlignedWithBtc(symbol, direction, btcTrendBias)) {
+            return PairScanResult(
+                symbol = symbol,
+                baseAsset = baseAsset,
+                lastClose1h = signalCandle.close,
+                trend4h = trendBias,
+                adx4h = trendAdx,
+                ema200_4h = trendEma,
+                ema50_1h = entryEma,
+                rsi14_1h = entryRsi,
+                atr14_1h = entryAtr,
+                signal = null,
+                statusNote = "Blocked by BTC alignment (BTC is ${btcTrendBias?.name ?: "NEUTRAL"})",
+                filterMode = mode
+            )
+        }
+
         val upperMult = if (mode == StrategyFilterMode.STRICT) PULLBACK_UPPER_ATR_MULT else BALANCED_PULLBACK_UPPER_ATR_MULT
         val lowerMult = PULLBACK_LOWER_ATR_MULT
         val pullbackCandles = if (mode == StrategyFilterMode.STRICT) {
@@ -314,9 +338,50 @@ class StrategyEngine {
             )
         }
 
-        // Compute SL (1.5 * ATR) and Multi-TP
+        // Candle Quality 1: Close Location (must close in top 40% for LONG / bottom 40% for SHORT)
+        if (!passesCloseLocationFilter(signalCandle, direction)) {
+            return PairScanResult(
+                symbol = symbol,
+                baseAsset = baseAsset,
+                lastClose1h = signalCandle.close,
+                trend4h = trendBias,
+                adx4h = trendAdx,
+                ema200_4h = trendEma,
+                ema50_1h = entryEma,
+                rsi14_1h = entryRsi,
+                atr14_1h = entryAtr,
+                signal = null,
+                statusNote = "Rejected: weak bounce wick (close outside 40% range)",
+                filterMode = mode
+            )
+        }
+
+        // Candle Quality 2: Anti-chasing (entry close must stay within 1.2 * ATR of entry EMA)
+        if (!passesAntiChasingFilter(signalCandle.close, entryEma, entryAtr, direction)) {
+            return PairScanResult(
+                symbol = symbol,
+                baseAsset = baseAsset,
+                lastClose1h = signalCandle.close,
+                trend4h = trendBias,
+                adx4h = trendAdx,
+                ema200_4h = trendEma,
+                ema50_1h = entryEma,
+                rsi14_1h = entryRsi,
+                atr14_1h = entryAtr,
+                signal = null,
+                statusNote = "Rejected: anti-chasing (> 1.2×ATR from EMA($entryEmaPeriod))",
+                filterMode = mode
+            )
+        }
+
+        // Compute Structural SL behind pullback wick: max(1.5 * ATR, pullbackLow/High ± 0.25 * ATR), capped at 2.2 * ATR
         val entryPrice = signalCandle.close
-        val slDistance = SL_ATR_MULT * entryAtr
+        val slDistance = calculateStructuralSlDistance(
+            entryPrice = entryPrice,
+            direction = direction,
+            entryAtr = entryAtr,
+            pullbackCandles = pullbackCandles
+        )
         val tp1Mult = TP1_RR
         val tp2Mult = if (mode == StrategyFilterMode.STRICT) TP2_RR else BALANCED_TP2_RR
         val tp3Mult = if (mode == StrategyFilterMode.STRICT) TP3_RR else BALANCED_TP3_RR
@@ -460,11 +525,117 @@ class StrategyEngine {
         const val PULLBACK_UPPER_ATR_MULT = 0.8
         const val PULLBACK_LOWER_ATR_MULT = 1.5
 
+        // Candle Quality & Structural SL parameters
+        const val CLOSE_LOCATION_MIN_RATIO = 0.60 // top 40% for LONG / bottom 40% for SHORT
+        const val ANTI_CHASING_MAX_ATR_MULT = 1.2
+        const val STRUCTURAL_SL_WICK_BUFFER_ATR = 0.25
+        const val STRUCTURAL_SL_MAX_ATR_MULT = 2.2
+
         const val SL_ATR_MULT = 1.5
         const val TP1_RR = 1.5
         const val TP2_RR = 2.5
         const val TP3_RR = 4.0
         const val MIN_PRIMARY_RR = 2.0
+
+        /**
+         * Computes BTCUSDT higher-timeframe trend bias for altcoin alignment filtering.
+         */
+        fun evaluateTrendBias(
+            trendCandles: List<Candle>,
+            mode: StrategyFilterMode
+        ): TrendBias {
+            val emaPeriod = if (mode == StrategyFilterMode.STRICT) EMA_4H_PERIOD else BALANCED_TREND_EMA_PERIOD
+            val minAdx = if (mode == StrategyFilterMode.STRICT) MIN_ADX_TREND else BALANCED_MIN_ADX_TREND
+            if (trendCandles.size < emaPeriod) return TrendBias.NEUTRAL
+
+            val closes = trendCandles.map { it.close }
+            val ema = calculateEma(closes, emaPeriod).last()
+            val adx = calculateAdx(trendCandles, INDICATOR_PERIOD).last()
+            val lastClose = closes.last()
+            return when {
+                ema.isNaN() || adx.isNaN() -> TrendBias.NEUTRAL
+                adx > minAdx && lastClose > ema -> TrendBias.BULLISH
+                adx > minAdx && lastClose < ema -> TrendBias.BEARISH
+                else -> TrendBias.NEUTRAL
+            }
+        }
+
+        /**
+         * Returns true if [symbol] trade [direction] aligns with [btcTrendBias].
+         * BTCUSDT itself is never blocked; NEUTRAL/null BTC allows both directions.
+         */
+        fun isAlignedWithBtc(
+            symbol: String,
+            direction: TradeDirection,
+            btcTrendBias: TrendBias?
+        ): Boolean {
+            if (symbol.trim().equals("BTCUSDT", ignoreCase = true)) return true
+            if (btcTrendBias == null || btcTrendBias == TrendBias.NEUTRAL) return true
+            return when (direction) {
+                TradeDirection.LONG -> btcTrendBias != TrendBias.BEARISH
+                TradeDirection.SHORT -> btcTrendBias != TrendBias.BULLISH
+            }
+        }
+
+        /**
+         * Close Location quality guard:
+         * LONG candle must close in the top 40% of its range; SHORT in the bottom 40%.
+         */
+        fun passesCloseLocationFilter(candle: Candle, direction: TradeDirection): Boolean {
+            val range = candle.high - candle.low
+            if (range <= 0.0) return false
+            val strength = when (direction) {
+                TradeDirection.LONG -> (candle.close - candle.low) / range
+                TradeDirection.SHORT -> (candle.high - candle.close) / range
+            }
+            return strength >= CLOSE_LOCATION_MIN_RATIO
+        }
+
+        /**
+         * Anti-chasing guard: bounce close must not extend more than 1.2 * ATR away from entry EMA.
+         */
+        fun passesAntiChasingFilter(
+            closePrice: Double,
+            entryEma: Double,
+            entryAtr: Double,
+            direction: TradeDirection
+        ): Boolean {
+            if (entryAtr <= 0.0) return false
+            val extension = when (direction) {
+                TradeDirection.LONG -> closePrice - entryEma
+                TradeDirection.SHORT -> entryEma - closePrice
+            }
+            return extension <= (ANTI_CHASING_MAX_ATR_MULT * entryAtr)
+        }
+
+        /**
+         * Structural Stop-Loss behind the pullback swing wick:
+         * `max(1.5 * ATR, pullbackLow/High ± 0.25 * ATR)` capped at `2.2 * ATR`.
+         */
+        fun calculateStructuralSlDistance(
+            entryPrice: Double,
+            direction: TradeDirection,
+            entryAtr: Double,
+            pullbackCandles: List<Candle>
+        ): Double {
+            val baseAtrSl = SL_ATR_MULT * entryAtr
+            val maxAtrSl = STRUCTURAL_SL_MAX_ATR_MULT * entryAtr
+            if (pullbackCandles.isEmpty() || entryAtr <= 0.0) return baseAtrSl
+
+            val structuralDist = when (direction) {
+                TradeDirection.LONG -> {
+                    val pullbackLow = pullbackCandles.minOf { it.low }
+                    val slPrice = pullbackLow - (STRUCTURAL_SL_WICK_BUFFER_ATR * entryAtr)
+                    (entryPrice - slPrice).coerceAtLeast(0.0)
+                }
+                TradeDirection.SHORT -> {
+                    val pullbackHigh = pullbackCandles.maxOf { it.high }
+                    val slPrice = pullbackHigh + (STRUCTURAL_SL_WICK_BUFFER_ATR * entryAtr)
+                    (slPrice - entryPrice).coerceAtLeast(0.0)
+                }
+            }
+            return max(baseAtrSl, structuralDist).coerceAtMost(maxAtrSl)
+        }
 
         /**
          * Calculates automatic Stop-Loss (ATR-based or fixed %) and Multi-TP levels for Manual Trade entry.

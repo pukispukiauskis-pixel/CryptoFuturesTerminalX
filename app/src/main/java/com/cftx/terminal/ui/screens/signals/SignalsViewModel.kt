@@ -773,7 +773,9 @@ class SignalsViewModel(
 
     private suspend fun scanMarket(manual: Boolean) {
         val symbolsToScan = watchlistStore.currentSymbols()
-        val mode = riskSettingsStore.settings.value.strategyMode
+        val riskSettings = riskSettingsStore.settings.value
+        val mode = riskSettings.strategyMode
+        val enforceBtcAlignment = riskSettings.btcTrendAlignmentEnabled
         val entryInterval = if (mode == StrategyFilterMode.STRICT) KlineInterval.H1 else KlineInterval.M15
         val trendInterval = if (mode == StrategyFilterMode.STRICT) KlineInterval.H4 else KlineInterval.H1
 
@@ -790,6 +792,17 @@ class SignalsViewModel(
         val errors = mutableListOf<String>()
         val evalEquity = currentState.balance.totalEquityUsdt.takeIf { it > 0.0 } ?: 10_000.0
         val evalAvail = currentState.balance.availableUsdt.takeIf { it > 0.0 } ?: evalEquity
+
+        // Compute BTCUSDT higher-timeframe trend bias once for altcoin alignment filtering
+        val btcTrendBias: TrendBias? = if (enforceBtcAlignment) {
+            val btcTrendRes = bybitMarketClient.fetchKlines("BTCUSDT", trendInterval, BybitMarketClient.DEFAULT_CANDLE_LIMIT)
+            btcTrendRes.getOrNull()?.let { candles ->
+                val closedBtcTrend = dropFormingCandle(candles, trendInterval, nowMs)
+                StrategyEngine.evaluateTrendBias(closedBtcTrend, mode)
+            }
+        } else {
+            null
+        }
 
         val concurrencyGate = Semaphore(permits = 4)
 
@@ -827,6 +840,8 @@ class SignalsViewModel(
                             availableBalanceUsdt = evalAvail,
                             riskPercent = currentState.riskPercent,
                             leverage = currentState.leverage,
+                            btcTrendBias = btcTrendBias,
+                            enforceBtcAlignment = enforceBtcAlignment,
                             nowMs = nowMs
                         )
                     }
@@ -1128,7 +1143,8 @@ class SignalsViewModel(
                         isOpen = true,
                         openedAtMs = now,
                         tradingMode = activeMode.storageValue,
-                        autoMultiTpActive = exec.autoMultiTpActive
+                        autoMultiTpActive = exec.autoMultiTpActive,
+                        initialSizeBase = exec.executedQtyBase.takeIf { it > 0.0 } ?: calc.positionSizeBase
                     )
                     tradeJournalDao.upsertPosition(posEntity)
                     if (!signal.isManual) {

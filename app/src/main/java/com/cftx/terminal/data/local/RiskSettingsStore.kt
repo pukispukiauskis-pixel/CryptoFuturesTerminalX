@@ -23,7 +23,9 @@ data class RiskSettings(
     val marginMode: String = "Isolated",
     val blockUnsafeLiquidation: Boolean = true,
     val strategyMode: StrategyFilterMode = StrategyFilterMode.STRICT,
-    val autoMultiTpEnabled: Boolean = true
+    val autoMultiTpEnabled: Boolean = true,
+    val autoBreakevenAfterTp1Enabled: Boolean = true,
+    val btcTrendAlignmentEnabled: Boolean = true
 )
 
 /**
@@ -78,6 +80,16 @@ class RiskSettingsStore(context: Context) {
         _settings.value = _settings.value.copy(autoMultiTpEnabled = enabled)
     }
 
+    fun updateAutoBreakevenAfterTp1Enabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_BE_AFTER_TP1, enabled).apply()
+        _settings.value = _settings.value.copy(autoBreakevenAfterTp1Enabled = enabled)
+    }
+
+    fun updateBtcTrendAlignmentEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_BTC_TREND_ALIGNMENT, enabled).apply()
+        _settings.value = _settings.value.copy(btcTrendAlignmentEnabled = enabled)
+    }
+
     fun applyAll(newSettings: RiskSettings) {
         val clampedRisk = newSettings.defaultRiskPercent.coerceIn(0.25, 5.0)
         val clampedMax = newSettings.maxLeverage.coerceIn(MIN_LEVERAGE, MAX_LEVERAGE)
@@ -89,6 +101,8 @@ class RiskSettingsStore(context: Context) {
             .putBoolean(KEY_BLOCK_UNSAFE_LIQ, newSettings.blockUnsafeLiquidation)
             .putString(KEY_STRATEGY_MODE, newSettings.strategyMode.name)
             .putBoolean(KEY_AUTO_MULTI_TP, newSettings.autoMultiTpEnabled)
+            .putBoolean(KEY_AUTO_BE_AFTER_TP1, newSettings.autoBreakevenAfterTp1Enabled)
+            .putBoolean(KEY_BTC_TREND_ALIGNMENT, newSettings.btcTrendAlignmentEnabled)
             .apply()
         _settings.value = RiskSettings(
             defaultRiskPercent = clampedRisk,
@@ -97,7 +111,9 @@ class RiskSettingsStore(context: Context) {
             marginMode = "Isolated",
             blockUnsafeLiquidation = newSettings.blockUnsafeLiquidation,
             strategyMode = newSettings.strategyMode,
-            autoMultiTpEnabled = newSettings.autoMultiTpEnabled
+            autoMultiTpEnabled = newSettings.autoMultiTpEnabled,
+            autoBreakevenAfterTp1Enabled = newSettings.autoBreakevenAfterTp1Enabled,
+            btcTrendAlignmentEnabled = newSettings.btcTrendAlignmentEnabled
         )
     }
 
@@ -112,7 +128,9 @@ class RiskSettingsStore(context: Context) {
             marginMode = "Isolated",
             blockUnsafeLiquidation = prefs.getBoolean(KEY_BLOCK_UNSAFE_LIQ, true),
             strategyMode = mode,
-            autoMultiTpEnabled = prefs.getBoolean(KEY_AUTO_MULTI_TP, true)
+            autoMultiTpEnabled = prefs.getBoolean(KEY_AUTO_MULTI_TP, true),
+            autoBreakevenAfterTp1Enabled = prefs.getBoolean(KEY_AUTO_BE_AFTER_TP1, true),
+            btcTrendAlignmentEnabled = prefs.getBoolean(KEY_BTC_TREND_ALIGNMENT, true)
         )
     }
 
@@ -126,5 +144,7 @@ class RiskSettingsStore(context: Context) {
         private const val KEY_BLOCK_UNSAFE_LIQ = "block_unsafe_liq"
         private const val KEY_STRATEGY_MODE = "strategy_filter_mode"
         private const val KEY_AUTO_MULTI_TP = "auto_multi_tp_enabled"
+        private const val KEY_AUTO_BE_AFTER_TP1 = "auto_be_after_tp1_enabled"
+        private const val KEY_BTC_TREND_ALIGNMENT = "btc_trend_alignment_enabled"
     }
 }

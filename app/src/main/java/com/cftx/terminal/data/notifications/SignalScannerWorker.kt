@@ -62,6 +62,19 @@ class SignalScannerWorker(
         val nowMs = System.currentTimeMillis()
         signalInboxStore.refresh(nowMs)
         val openPositionSymbols = fetchOpenPositionSymbols(riskSettings)
+        val enforceBtcAlignment = riskSettings.btcTrendAlignmentEnabled
+        val btcTrendBias = if (enforceBtcAlignment) {
+            marketClient.fetchKlines(
+                symbol = "BTCUSDT",
+                interval = trendInterval,
+                limit = BybitMarketClient.DEFAULT_CANDLE_LIMIT
+            ).getOrNull()?.let { candles ->
+                val closedBtcTrend = dropFormingCandle(candles, trendInterval, nowMs)
+                StrategyEngine.evaluateTrendBias(closedBtcTrend, mode)
+            }
+        } else {
+            null
+        }
         val gate = Semaphore(permits = 3)
         val evalLeverage = riskSettings.defaultLeverage.coerceIn(1, riskSettings.maxLeverage)
 
@@ -92,6 +105,8 @@ class SignalScannerWorker(
                                 mode = mode,
                                 riskPercent = riskSettings.defaultRiskPercent,
                                 leverage = evalLeverage,
+                                btcTrendBias = btcTrendBias,
+                                enforceBtcAlignment = enforceBtcAlignment,
                                 nowMs = nowMs
                             )
 

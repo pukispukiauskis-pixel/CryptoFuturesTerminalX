@@ -343,6 +343,14 @@ class SettingsViewModel(
         riskSettingsStore.updateAutoMultiTpEnabled(enabled)
     }
 
+    fun setAutoBreakevenAfterTp1Enabled(enabled: Boolean) {
+        riskSettingsStore.updateAutoBreakevenAfterTp1Enabled(enabled)
+    }
+
+    fun setBtcTrendAlignmentEnabled(enabled: Boolean) {
+        riskSettingsStore.updateBtcTrendAlignmentEnabled(enabled)
+    }
+
     fun setBackgroundAlertsEnabled(context: Context, enabled: Boolean) {
         signalAlertStore.setBackgroundAlertsEnabled(enabled)
         if (enabled) {

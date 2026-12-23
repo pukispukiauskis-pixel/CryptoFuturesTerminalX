@@ -16,6 +16,7 @@ import com.cftx.terminal.data.local.DemoBalanceCalculator
 import com.cftx.terminal.data.local.DemoBalanceConfig
 import com.cftx.terminal.data.local.PositionEntity
 import com.cftx.terminal.data.local.RawWalletSnapshot
+import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.TradeJournalDao
 import com.cftx.terminal.data.local.TradeJournalEntity
 import com.cftx.terminal.data.local.TradingMode
@@ -209,7 +210,8 @@ class PositionsViewModel(
     private val bybitMarketClient: BybitMarketClient,
     private val bybitPrivateApiClient: BybitPrivateApiClient,
     private val tradeJournalDao: TradeJournalDao,
-    private val tradingModeStore: TradingModeStore
+    private val tradingModeStore: TradingModeStore,
+    private val riskSettingsStore: RiskSettingsStore
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -387,14 +389,18 @@ class PositionsViewModel(
 
                     val report = positionSyncEngine.syncWithExchange(
                         equityUsdtHint = _uiState.value.totalEquityUsdt,
-                        tradingMode = activeMode
+                        tradingMode = activeMode,
+                        autoBreakevenAfterTp1Enabled = riskSettingsStore.settings.value.autoBreakevenAfterTp1Enabled
                     )
                     when {
-                        report.closedOnExchange.isNotEmpty() -> {
-                            val summary = report.closedOnExchange.joinToString("\n") { it.formatBanner() }
+                        report.closedOnExchange.isNotEmpty() || report.breakevenMoved.isNotEmpty() -> {
+                            val parts = buildList {
+                                report.closedOnExchange.forEach { add(it.formatBanner()) }
+                                report.breakevenMoved.forEach { add(it.formatBanner()) }
+                            }
                             _uiState.update {
                                 it.copy(
-                                    statusBanner = summary,
+                                    statusBanner = parts.joinToString("\n"),
                                     statusBannerIsError = false
                                 )
                             }
@@ -954,7 +960,8 @@ class PositionsViewModel(
         private val bybitMarketClient: BybitMarketClient,
         private val bybitPrivateApiClient: BybitPrivateApiClient,
         private val tradeJournalDao: TradeJournalDao,
-        private val tradingModeStore: TradingModeStore
+        private val tradingModeStore: TradingModeStore,
+        private val riskSettingsStore: RiskSettingsStore
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -963,7 +970,8 @@ class PositionsViewModel(
                 bybitMarketClient = bybitMarketClient,
                 bybitPrivateApiClient = bybitPrivateApiClient,
                 tradeJournalDao = tradeJournalDao,
-                tradingModeStore = tradingModeStore
+                tradingModeStore = tradingModeStore,
+                riskSettingsStore = riskSettingsStore
             ) as T
         }
     }

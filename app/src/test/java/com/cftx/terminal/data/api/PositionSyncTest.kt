@@ -43,6 +43,7 @@ class PositionSyncTest {
         var closedPnlBySymbol: Map<String, BybitApiResult<List<BybitClosedPnlRecord>>> = emptyMap()
     ) : BybitPositionRemoteSource {
         val closedPnlQueriedSymbols = mutableListOf<String>()
+        val tradingStopsUpdated = mutableListOf<Triple<String, Double, String>>()
 
         override fun hasCredentials(): Boolean = hasCreds
 
@@ -51,6 +52,15 @@ class PositionSyncTest {
         override suspend fun getClosedPnl(symbol: String, limit: Int): BybitApiResult<List<BybitClosedPnlRecord>> {
             closedPnlQueriedSymbols.add(symbol)
             return closedPnlBySymbol[symbol] ?: BybitApiResult.Success(emptyList())
+        }
+
+        override suspend fun setTradingStop(
+            symbol: String,
+            stopLossPrice: Double,
+            direction: String
+        ): BybitApiResult<Unit> {
+            tradingStopsUpdated.add(Triple(symbol, stopLossPrice, direction))
+            return BybitApiResult.Success(Unit)
         }
     }
 
@@ -218,5 +228,65 @@ class PositionSyncTest {
         assertEquals(-1.4125, rec.closedPnl, 0.0001)
         assertEquals(1700000900000L, rec.updatedTimeMs)
         assertNotNull(rec.orderId)
+    }
+
+    @Test
+    fun autoBreakevenAfterTp1_movesSlToEntryPlusFeeBufferWhenSizeDrops50Percent() = runBlocking {
+        val initialEth = sampleOpenEthPosition().copy(
+            sizeBase = 0.10,
+            initialSizeBase = 0.10,
+            entryPrice = 3200.0,
+            stopLossPrice = 3100.0,
+            tp1Hit = false
+        )
+        val store = FakeLocalPositionStore(initialPositions = listOf(initialEth))
+        // After TP1 (50%) fills on Bybit, remaining size is 0.05
+        val remoteHalfRemaining = BybitOpenPosition(
+            symbol = "ETHUSDT",
+            baseAsset = "ETH",
+            direction = "LONG",
+            sizeBase = 0.05,
+            entryPrice = 3200.0,
+            leverage = 5,
+            marginMode = "Isolated",
+            marginUsdt = 32.0,
+            liquidationPrice = 2580.0,
+            stopLossPrice = 3100.0,
+            takeProfitPrice = 0.0,
+            unrealizedPnlUsdt = 4.5
+        )
+        val remote = FakeBybitRemoteSource(
+            openPositionsResult = BybitApiResult.Success(listOf(remoteHalfRemaining))
+        )
+
+        val engine = PositionSyncEngine(remoteSource = remote, localStore = store)
+        val report = engine.syncWithExchange(
+            equityUsdtHint = 500.0,
+            autoBreakevenAfterTp1Enabled = true
+        )
+
+        // SL moved automatically to entry * 1.001 = 3203.20
+        assertEquals(1, remote.tradingStopsUpdated.size)
+        val (sym, newSl, dir) = remote.tradingStopsUpdated.first()
+        assertEquals("ETHUSDT", sym)
+        assertEquals(3203.20, newSl, 0.001)
+        assertEquals("LONG", dir)
+
+        assertEquals(1, report.breakevenMoved.size)
+        val updatedLocal = store.positions[initialEth.id]!!
+        assertTrue(updatedLocal.tp1Hit)
+        assertEquals(3203.20, updatedLocal.stopLossPrice, 0.001)
+
+        // Second sync does NOT call setTradingStop again because tp1Hit is already true
+        engine.syncWithExchange(equityUsdtHint = 500.0, autoBreakevenAfterTp1Enabled = true)
+        assertEquals(1, remote.tradingStopsUpdated.size)
+    }
+
+    @Test
+    fun autoBreakevenAfterTp1_shortUsesMinusFeeBufferAndRespectsToggleOff() {
+        assertEquals(99.9, PositionSyncEngine.calculateBreakevenSlWithFeeBuffer(100.0, "SHORT"), 0.0001)
+        assertEquals(100.1, PositionSyncEngine.calculateBreakevenSlWithFeeBuffer(100.0, "LONG"), 0.0001)
+        assertTrue(PositionSyncEngine.isTp1ReductionDetected(initialSizeBase = 0.10, currentSizeBase = 0.05))
+        assertFalse(PositionSyncEngine.isTp1ReductionDetected(initialSizeBase = 0.10, currentSizeBase = 0.08))
     }
 }

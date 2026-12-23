@@ -15,6 +15,11 @@ interface BybitPositionRemoteSource {
     suspend fun getOpenPositions(): BybitApiResult<List<BybitOpenPosition>>
     suspend fun getClosedPnl(symbol: String, limit: Int = 5): BybitApiResult<List<BybitClosedPnlRecord>>
     suspend fun cancelAllOrders(symbol: String): BybitApiResult<Unit> = BybitApiResult.Success(Unit)
+    suspend fun setTradingStop(
+        symbol: String,
+        stopLossPrice: Double,
+        direction: String
+    ): BybitApiResult<Unit> = BybitApiResult.Success(Unit)
 }
 
 class BybitApiPositionRemoteSource(
@@ -26,6 +31,16 @@ class BybitApiPositionRemoteSource(
         client.getClosedPnl(symbol = symbol, limit = limit)
     override suspend fun cancelAllOrders(symbol: String): BybitApiResult<Unit> =
         client.cancelAllOrders(symbol = symbol)
+    override suspend fun setTradingStop(
+        symbol: String,
+        stopLossPrice: Double,
+        direction: String
+    ): BybitApiResult<Unit> = client.setTradingStop(
+        symbol = symbol,
+        stopLossPrice = stopLossPrice,
+        takeProfitPrice = null,
+        direction = direction
+    )
 }
 
 /**
@@ -61,9 +76,25 @@ data class ExchangeClosedNotice(
     }
 }
 
+data class AutoBreakevenNotice(
+    val symbol: String,
+    val direction: String,
+    val breakevenStopLoss: Double
+) {
+    fun formatBanner(): String {
+        val priceFormatted = if (breakevenStopLoss >= 100.0) {
+            String.format(Locale.US, "%.2f", breakevenStopLoss)
+        } else {
+            String.format(Locale.US, "%.3f", breakevenStopLoss)
+        }
+        return "$symbol TP1 suveikė → SL automatiškai perkeltas į Breakeven ($$priceFormatted)"
+    }
+}
+
 data class PositionSyncReport(
     val syncedOpenCount: Int,
     val closedOnExchange: List<ExchangeClosedNotice> = emptyList(),
+    val breakevenMoved: List<AutoBreakevenNotice> = emptyList(),
     val errorMessage: String? = null,
     val missingCredentials: Boolean = false
 )
@@ -83,7 +114,8 @@ class PositionSyncEngine(
     suspend fun syncWithExchange(
         equityUsdtHint: Double = 0.0,
         nowMs: Long = System.currentTimeMillis(),
-        tradingMode: TradingMode = TradingMode.LIVE
+        tradingMode: TradingMode = TradingMode.LIVE,
+        autoBreakevenAfterTp1Enabled: Boolean = true
     ): PositionSyncReport {
         if (!remoteSource.hasCredentials()) {
             return PositionSyncReport(
@@ -113,6 +145,7 @@ class PositionSyncEngine(
         val localByKey = localOpenPositions.associateBy { positionKey(it.symbol, it.direction) }
 
         val closedNotices = mutableListOf<ExchangeClosedNotice>()
+        val breakevenNotices = mutableListOf<AutoBreakevenNotice>()
 
         // 1. Any local open position absent from live Bybit open list (or size == 0) is already closed on exchange
         for (localPos in localOpenPositions) {
@@ -123,23 +156,62 @@ class PositionSyncEngine(
             }
         }
 
-        // 2. Upsert all live Bybit open positions as authoritative Single Source of Truth for this mode
+        // 2. Upsert all live Bybit open positions + detect TP1 ~45-55% size drop for Auto SL -> Breakeven
         for (remote in liveRemotePositions) {
             val key = positionKey(remote.symbol, remote.direction)
             val existing = localByKey[key]
+            var effectiveRemote = remote
+            var markTp1Hit = existing?.tp1Hit ?: false
+
+            if (autoBreakevenAfterTp1Enabled && existing != null && !existing.tp1Hit) {
+                val referenceInitial = existing.initialSizeBase.takeIf { it > 0.0 } ?: existing.sizeBase
+                if (isTp1ReductionDetected(referenceInitial, remote.sizeBase)) {
+                    val beSl = calculateBreakevenSlWithFeeBuffer(remote.entryPrice, remote.direction)
+                    val isLong = remote.direction.equals("LONG", ignoreCase = true)
+                    val shouldUpdateSl = if (isLong) {
+                        remote.stopLossPrice < beSl
+                    } else {
+                        remote.stopLossPrice <= 0.0 || remote.stopLossPrice > beSl
+                    }
+                    if (shouldUpdateSl && beSl > 0.0) {
+                        val stopRes = remoteSource.setTradingStop(
+                            symbol = remote.symbol,
+                            stopLossPrice = beSl,
+                            direction = remote.direction
+                        )
+                        if (stopRes is BybitApiResult.Success) {
+                            markTp1Hit = true
+                            effectiveRemote = remote.copy(stopLossPrice = beSl)
+                            breakevenNotices.add(
+                                AutoBreakevenNotice(
+                                    symbol = remote.symbol,
+                                    direction = remote.direction,
+                                    breakevenStopLoss = beSl
+                                )
+                            )
+                        }
+                    } else {
+                        // Already protected at or beyond breakeven
+                        markTp1Hit = true
+                    }
+                }
+            }
+
             val merged = mapRemoteToEntity(
-                remote = remote,
+                remote = effectiveRemote,
                 existing = existing,
                 equityUsdtHint = equityUsdtHint,
                 nowMs = nowMs,
-                tradingMode = tradingMode
+                tradingMode = tradingMode,
+                tp1HitOverride = markTp1Hit
             )
             localStore.upsertPosition(merged)
         }
 
         return PositionSyncReport(
             syncedOpenCount = liveRemotePositions.size,
-            closedOnExchange = closedNotices
+            closedOnExchange = closedNotices,
+            breakevenMoved = breakevenNotices
         )
     }
 
@@ -294,7 +366,8 @@ class PositionSyncEngine(
         existing: PositionEntity?,
         equityUsdtHint: Double,
         nowMs: Long,
-        tradingMode: TradingMode
+        tradingMode: TradingMode,
+        tp1HitOverride: Boolean = existing?.tp1Hit ?: false
     ): PositionEntity {
         val isLong = remote.direction.equals("LONG", ignoreCase = true)
         val sl = if (remote.stopLossPrice > 0.0) remote.stopLossPrice else existing?.stopLossPrice ?: 0.0
@@ -308,6 +381,9 @@ class PositionSyncEngine(
         val riskUsdt = riskDist * remote.sizeBase
         val equity = equityUsdtHint.takeIf { it > 0.0 } ?: 10_000.0
         val riskPct = (riskUsdt / equity) * 100.0
+        val preservedInitialSize = existing?.initialSizeBase?.takeIf { it > 0.0 }
+            ?: existing?.sizeBase?.takeIf { it > 0.0 }
+            ?: remote.sizeBase
 
         return PositionEntity(
             id = existing?.takeIf {
@@ -331,18 +407,40 @@ class PositionSyncEngine(
             riskPercent = riskPct,
             riskAmountUsdt = riskUsdt,
             riskRewardRatio = rr,
-            tp1Hit = existing?.tp1Hit ?: false,
+            tp1Hit = tp1HitOverride,
             trailingActive = existing?.trailingActive ?: false,
             isOpen = true,
             openedAtMs = existing?.openedAtMs ?: nowMs,
             journalTagsCsv = existing?.journalTagsCsv ?: "",
             journalNote = existing?.journalNote ?: "",
             tradingMode = tradingMode.storageValue,
-            autoMultiTpActive = existing?.autoMultiTpActive ?: false
+            autoMultiTpActive = existing?.autoMultiTpActive ?: false,
+            initialSizeBase = preservedInitialSize
         )
     }
 
     private fun positionKey(symbol: String, direction: String): String {
         return "${symbol.trim().uppercase(Locale.US)}_${direction.trim().uppercase(Locale.US)}"
+    }
+
+    companion object {
+        const val BREAKEVEN_FEE_BUFFER_RATIO = 0.001 // ±0.1% fee buffer
+        const val TP1_REDUCTION_MIN_RATIO = 0.42
+        const val TP1_REDUCTION_MAX_RATIO = 0.58
+
+        fun isTp1ReductionDetected(initialSizeBase: Double, currentSizeBase: Double): Boolean {
+            if (initialSizeBase <= 0.0 || currentSizeBase <= 0.0 || currentSizeBase >= initialSizeBase) return false
+            val reduction = (initialSizeBase - currentSizeBase) / initialSizeBase
+            return reduction in TP1_REDUCTION_MIN_RATIO..TP1_REDUCTION_MAX_RATIO
+        }
+
+        fun calculateBreakevenSlWithFeeBuffer(entryPrice: Double, direction: String): Double {
+            if (entryPrice <= 0.0) return 0.0
+            return if (direction.equals("LONG", ignoreCase = true)) {
+                entryPrice * (1.0 + BREAKEVEN_FEE_BUFFER_RATIO)
+            } else {
+                entryPrice * (1.0 - BREAKEVEN_FEE_BUFFER_RATIO)
+            }
+        }
     }
 }

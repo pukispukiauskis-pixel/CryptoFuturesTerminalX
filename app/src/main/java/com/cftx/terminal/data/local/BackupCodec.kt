@@ -79,6 +79,8 @@ object BackupCodec {
                     put("blockUnsafeLiquidation", riskSettings.blockUnsafeLiquidation)
                     put("strategyMode", riskSettings.strategyMode.name)
                     put("autoMultiTpEnabled", riskSettings.autoMultiTpEnabled)
+                    put("autoBreakevenAfterTp1Enabled", riskSettings.autoBreakevenAfterTp1Enabled)
+                    put("btcTrendAlignmentEnabled", riskSettings.btcTrendAlignmentEnabled)
                 }
             )
             put(
@@ -118,6 +120,7 @@ object BackupCodec {
                                 put("journalNote", p.journalNote)
                                 put("tradingMode", p.tradingMode)
                                 put("autoMultiTpActive", p.autoMultiTpActive)
+                                put("initialSizeBase", p.initialSizeBase)
                             }
                         )
                     }
@@ -160,7 +163,9 @@ object BackupCodec {
                 marginMode = "Isolated",
                 blockUnsafeLiquidation = rsObj.optBoolean("blockUnsafeLiquidation", true),
                 strategyMode = StrategyFilterMode.fromStored(rsObj.optString("strategyMode", "")),
-                autoMultiTpEnabled = rsObj.optBoolean("autoMultiTpEnabled", true)
+                autoMultiTpEnabled = rsObj.optBoolean("autoMultiTpEnabled", true),
+                autoBreakevenAfterTp1Enabled = rsObj.optBoolean("autoBreakevenAfterTp1Enabled", true),
+                btcTrendAlignmentEnabled = rsObj.optBoolean("btcTrendAlignmentEnabled", true)
             )
         } else {
             RiskSettings()
@@ -203,7 +208,8 @@ object BackupCodec {
                         journalTagsCsv = o.optString("journalTagsCsv", ""),
                         journalNote = o.optString("journalNote", ""),
                         tradingMode = TradingMode.fromStored(o.optString("tradingMode", "LIVE")).storageValue,
-                        autoMultiTpActive = o.optBoolean("autoMultiTpActive", false)
+                        autoMultiTpActive = o.optBoolean("autoMultiTpActive", false),
+                        initialSizeBase = o.optDouble("initialSizeBase", 0.0)
                     )
                 )
             }

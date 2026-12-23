@@ -863,6 +863,100 @@ fun SettingsScreen(
                     )
                 )
             }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.VerifiedUser,
+                        contentDescription = null,
+                        tint = CftxColors.LongGreen,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(9.dp))
+                    Column {
+                        Text(
+                            text = "Auto SL → Breakeven after TP1",
+                            color = CftxColors.TextPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Kiekio sumažėjus ~50% (TP1), automatiškai perkelia SL į Entry ±0.1%",
+                            color = CftxColors.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = risk.autoBreakevenAfterTp1Enabled,
+                    onCheckedChange = viewModel::setAutoBreakevenAfterTp1Enabled,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = CftxColors.TextPrimary,
+                        checkedTrackColor = CftxColors.LongGreen,
+                        uncheckedThumbColor = CftxColors.TextSecondary,
+                        uncheckedTrackColor = CftxColors.InputSurface
+                    )
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Security,
+                        contentDescription = null,
+                        tint = CftxColors.LiqOrange,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(9.dp))
+                    Column {
+                        Text(
+                            text = "BTC Trend Alignment (Altcoins)",
+                            color = CftxColors.TextPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Praleidžia altkoinų signalus tik jei BTCUSDT nejuda priešinga kryptimi",
+                            color = CftxColors.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = risk.btcTrendAlignmentEnabled,
+                    onCheckedChange = viewModel::setBtcTrendAlignmentEnabled,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = CftxColors.TextPrimary,
+                        checkedTrackColor = CftxColors.LiqOrange,
+                        uncheckedThumbColor = CftxColors.TextSecondary,
+                        uncheckedTrackColor = CftxColors.InputSurface
+                    )
+                )
+            }
         }
 
         // SECTION 3: Backup & Data (Local JSON Export / Import — NEVER exports API keys)

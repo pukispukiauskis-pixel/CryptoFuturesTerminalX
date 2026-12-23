@@ -96,11 +96,12 @@ class StrategyEngineTest {
         signal!!
         assertEquals(TradeDirection.LONG, signal.direction)
 
-        val expectedSlDist = 1.5 * signal.atr14
-        assertEquals(signal.entryPrice - expectedSlDist, signal.stopLossPrice, 0.01)
-        assertEquals(signal.entryPrice + expectedSlDist * 1.5, signal.tp1Price, 0.01)
-        assertEquals(signal.entryPrice + expectedSlDist * 2.5, signal.tp2Price, 0.01)
-        assertEquals(signal.entryPrice + expectedSlDist * 4.0, signal.tp3Price, 0.01)
+        val actualSlDist = signal.entryPrice - signal.stopLossPrice
+        assertTrue("SL distance should be >= 1.5*ATR", actualSlDist >= 1.5 * signal.atr14 - 0.01)
+        assertTrue("SL distance should be <= 2.2*ATR", actualSlDist <= 2.2 * signal.atr14 + 0.01)
+        assertEquals(signal.entryPrice + actualSlDist * 1.5, signal.tp1Price, 0.01)
+        assertEquals(signal.entryPrice + actualSlDist * 2.5, signal.tp2Price, 0.01)
+        assertEquals(signal.entryPrice + actualSlDist * 4.0, signal.tp3Price, 0.01)
         assertEquals(2.5, signal.primaryRiskReward, 0.01)
     }
 
@@ -125,11 +126,12 @@ class StrategyEngineTest {
         signal!!
         assertEquals(TradeDirection.SHORT, signal.direction)
 
-        val expectedSlDist = 1.5 * signal.atr14
-        assertEquals(signal.entryPrice + expectedSlDist, signal.stopLossPrice, 0.01)
-        assertEquals(signal.entryPrice - expectedSlDist * 1.5, signal.tp1Price, 0.01)
-        assertEquals(signal.entryPrice - expectedSlDist * 2.5, signal.tp2Price, 0.01)
-        assertEquals(signal.entryPrice - expectedSlDist * 4.0, signal.tp3Price, 0.01)
+        val actualSlDist = signal.stopLossPrice - signal.entryPrice
+        assertTrue("SL distance should be >= 1.5*ATR", actualSlDist >= 1.5 * signal.atr14 - 0.01)
+        assertTrue("SL distance should be <= 2.2*ATR", actualSlDist <= 2.2 * signal.atr14 + 0.01)
+        assertEquals(signal.entryPrice - actualSlDist * 1.5, signal.tp1Price, 0.01)
+        assertEquals(signal.entryPrice - actualSlDist * 2.5, signal.tp2Price, 0.01)
+        assertEquals(signal.entryPrice - actualSlDist * 4.0, signal.tp3Price, 0.01)
     }
 
     @Test
@@ -245,6 +247,70 @@ class StrategyEngineTest {
 
         assertNotNull("Strict v2 should trigger on healthy SHORT rejection with RSI=$bounceRsi, note=${result.statusNote}", result.signal)
         assertEquals(TradeDirection.SHORT, result.signal!!.direction)
+    }
+
+    @Test
+    fun candleQuality_closeLocationAndAntiChasing_rejectWeakWickAndOverextendedEntry() {
+        // Close Location: top 40% required for LONG
+        val strongLong = Candle(0L, open = 100.0, high = 110.0, low = 98.0, close = 107.0, volume = 100.0)
+        val weakUpperWickLong = Candle(0L, open = 100.0, high = 112.0, low = 99.0, close = 101.0, volume = 100.0)
+        assertTrue(StrategyEngine.passesCloseLocationFilter(strongLong, TradeDirection.LONG))
+        assertTrue(!StrategyEngine.passesCloseLocationFilter(weakUpperWickLong, TradeDirection.LONG))
+
+        // Close Location: bottom 40% required for SHORT
+        val strongShort = Candle(0L, open = 108.0, high = 110.0, low = 98.0, close = 101.0, volume = 100.0)
+        val weakLowerWickShort = Candle(0L, open = 108.0, high = 110.0, low = 95.0, close = 106.0, volume = 100.0)
+        assertTrue(StrategyEngine.passesCloseLocationFilter(strongShort, TradeDirection.SHORT))
+        assertTrue(!StrategyEngine.passesCloseLocationFilter(weakLowerWickShort, TradeDirection.SHORT))
+
+        // Anti-chasing: max 1.2 * ATR away from EMA
+        assertTrue(StrategyEngine.passesAntiChasingFilter(closePrice = 111.5, entryEma = 100.0, entryAtr = 10.0, direction = TradeDirection.LONG))
+        assertTrue(!StrategyEngine.passesAntiChasingFilter(closePrice = 113.0, entryEma = 100.0, entryAtr = 10.0, direction = TradeDirection.LONG))
+        assertTrue(StrategyEngine.passesAntiChasingFilter(closePrice = 88.5, entryEma = 100.0, entryAtr = 10.0, direction = TradeDirection.SHORT))
+        assertTrue(!StrategyEngine.passesAntiChasingFilter(closePrice = 87.0, entryEma = 100.0, entryAtr = 10.0, direction = TradeDirection.SHORT))
+    }
+
+    @Test
+    fun structuralSl_expandsBehindPullbackWickAndCapsAt2_2Atr() {
+        val atr = 10.0
+        val entry = 100.0
+
+        // Shallow pullback (low = 92): structural dist = (100 - (92 - 2.5)) = 10.5 < 1.5*ATR (15) -> uses 1.5*ATR = 15.0
+        val shallowCandles = listOf(Candle(0L, 98.0, 101.0, 92.0, 100.0, 100.0))
+        assertEquals(15.0, StrategyEngine.calculateStructuralSlDistance(entry, TradeDirection.LONG, atr, shallowCandles), 0.001)
+
+        // Deeper pullback wick (low = 83): structural dist = (100 - (83 - 2.5)) = 19.5 (between 15 and 22) -> uses 19.5
+        val deepCandles = listOf(Candle(0L, 95.0, 101.0, 83.0, 100.0, 100.0))
+        assertEquals(19.5, StrategyEngine.calculateStructuralSlDistance(entry, TradeDirection.LONG, atr, deepCandles), 0.001)
+
+        // Flash wick (low = 70): structural dist = 32.5 > 2.2*ATR (22) -> capped at 22.0
+        val extremeCandles = listOf(Candle(0L, 95.0, 101.0, 70.0, 100.0, 100.0))
+        assertEquals(22.0, StrategyEngine.calculateStructuralSlDistance(entry, TradeDirection.LONG, atr, extremeCandles), 0.001)
+    }
+
+    @Test
+    fun btcTrendAlignment_blocksOpposingAltcoinDirectionButAllowsAlignedAndBtcSelf() {
+        assertTrue(!StrategyEngine.isAlignedWithBtc("ETHUSDT", TradeDirection.LONG, TrendBias.BEARISH))
+        assertTrue(StrategyEngine.isAlignedWithBtc("ETHUSDT", TradeDirection.LONG, TrendBias.BULLISH))
+        assertTrue(StrategyEngine.isAlignedWithBtc("ETHUSDT", TradeDirection.LONG, TrendBias.NEUTRAL))
+        assertTrue(!StrategyEngine.isAlignedWithBtc("SOLUSDT", TradeDirection.SHORT, TrendBias.BULLISH))
+        assertTrue(StrategyEngine.isAlignedWithBtc("SOLUSDT", TradeDirection.SHORT, TrendBias.BEARISH))
+        // BTCUSDT itself is never blocked
+        assertTrue(StrategyEngine.isAlignedWithBtc("BTCUSDT", TradeDirection.LONG, TrendBias.BEARISH))
+
+        // Full engine integration: ETHUSDT LONG blocked when BTC is BEARISH and alignment enabled
+        val candles4h = buildTrendingCandles(count = 230, startPrice = 60_000.0, step = 140.0)
+        val candles1h = buildLongPullback1hSeries()
+        val blocked = engine.evaluatePair(
+            symbol = "ETHUSDT",
+            candles1h = candles1h,
+            candles4h = candles4h,
+            leverage = 5,
+            btcTrendBias = TrendBias.BEARISH,
+            enforceBtcAlignment = true
+        )
+        assertNull(blocked.signal)
+        assertTrue(blocked.statusNote.contains("Blocked by BTC alignment", ignoreCase = true))
     }
 
     @Test
@@ -479,29 +545,29 @@ class StrategyEngineTest {
         time += 3_600_000L
 
         // prev: inside/consolidation bar NOT touching EMA(50) band
-        val consOpen = ema50 + 1.1 * atr14
-        val consClose = ema50 + 1.2 * atr14
+        val consOpen = ema50 + 0.35 * atr14
+        val consClose = ema50 + 0.45 * atr14
         list.add(
             Candle(
                 openTimeMs = time,
                 open = consOpen,
-                high = consClose + 80.0,
-                low = consOpen - 20.0,
+                high = consClose + 60.0,
+                low = ema50 + 0.85 * atr14, // outside +0.8*ATR so only prev2 touched!
                 close = consClose,
                 volume = 1_100.0
             )
         )
         time += 3_600_000L
 
-        // curr: strong bullish bounce closing above EMA(50), pushing RSI into ~51..59
+        // curr: strong bullish bounce closing above EMA(50) within 1.2*ATR, top 40% close, pushing RSI into ~51..59
         val bounceOpen = consClose
-        val bounceClose = consClose + 520.0
+        val bounceClose = ema50 + 1.05 * atr14
         list.add(
             Candle(
                 openTimeMs = time,
                 open = bounceOpen,
-                high = bounceClose + 120.0,
-                low = bounceOpen - 30.0,
+                high = bounceClose + 45.0,
+                low = ema50 + 0.85 * atr14,
                 close = bounceClose,
                 volume = 2_100.0
             )
@@ -516,11 +582,16 @@ class StrategyEngineTest {
     private fun buildStrictV2ShortSeries(): List<Candle> {
         val list = buildShortPullback1hSeries().dropLast(1).toMutableList()
         val ema50 = StrategyEngine.calculateEma(list.map { it.close }, 50).last()
-        val time = list.last().openTimeMs + 3_600_000L
-        val rejectOpen = ema50 + 1.0
-        val rejectHigh = ema50 + 8.0
-        val rejectClose = ema50 - 55.0
-        val rejectLow = rejectClose - 6.0
+        val atr14 = StrategyEngine.calculateAtr(list, 14).last()
+        var time = list.last().openTimeMs + 3_600_000L
+        // prev: tags EMA50 zone and starts turning down (keeps prevRsi >= 48)
+        list.add(Candle(time, ema50 + 2.0, ema50 + 6.0, ema50 - 9.0, ema50 - 7.0, 1_900.0))
+        time += 3_600_000L
+        // curr: strong bearish rejection within 1.2*ATR of EMA50 and bottom 40% close, pushing RSI into (38..50)
+        val rejectOpen = ema50 - 7.0
+        val rejectHigh = ema50 - 3.0
+        val rejectClose = ema50 - (1.05 * atr14)
+        val rejectLow = rejectClose - 3.0
         list.add(Candle(time, rejectOpen, rejectHigh, rejectLow, rejectClose, 2_600.0))
         return list
     }

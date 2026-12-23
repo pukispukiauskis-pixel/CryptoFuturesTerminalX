@@ -110,7 +110,8 @@ class MainTerminalViewModel(
         viewModelScope.launch {
             if (bybitPrivateApiClient.hasCredentials()) {
                 startupPositionSyncEngine.syncWithExchange(
-                    tradingMode = tradingModeStore.currentMode()
+                    tradingMode = tradingModeStore.currentMode(),
+                    autoBreakevenAfterTp1Enabled = riskSettingsStore.settings.value.autoBreakevenAfterTp1Enabled
                 )
             }
         }
