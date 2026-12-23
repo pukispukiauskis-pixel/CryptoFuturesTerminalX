@@ -812,6 +812,57 @@ fun SettingsScreen(
                     )
                 )
             }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Tune,
+                        contentDescription = null,
+                        tint = CftxColors.AccentPurpleBright,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(9.dp))
+                    Column {
+                        Text(
+                            text = "Auto Multi-TP (50% / 30% / 20%)",
+                            color = CftxColors.TextPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (risk.autoMultiTpEnabled) {
+                                "Automatiškai išstato 3 reduceOnly TP Limit orderius (TP1/TP2/TP3)"
+                            } else {
+                                "Išjungta — vienas pilnas TP2 su įėjimo orderiu"
+                            },
+                            color = CftxColors.TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = risk.autoMultiTpEnabled,
+                    onCheckedChange = viewModel::setAutoMultiTpEnabled,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = CftxColors.TextPrimary,
+                        checkedTrackColor = CftxColors.AccentPurple,
+                        uncheckedThumbColor = CftxColors.TextSecondary,
+                        uncheckedTrackColor = CftxColors.InputSurface
+                    )
+                )
+            }
         }
 
         // SECTION 3: Backup & Data (Local JSON Export / Import — NEVER exports API keys)

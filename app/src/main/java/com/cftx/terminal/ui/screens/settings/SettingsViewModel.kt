@@ -339,6 +339,10 @@ class SettingsViewModel(
         riskSettingsStore.updateStrategyMode(mode)
     }
 
+    fun setAutoMultiTpEnabled(enabled: Boolean) {
+        riskSettingsStore.updateAutoMultiTpEnabled(enabled)
+    }
+
     fun setBackgroundAlertsEnabled(context: Context, enabled: Boolean) {
         signalAlertStore.setBackgroundAlertsEnabled(enabled)
         if (enabled) {

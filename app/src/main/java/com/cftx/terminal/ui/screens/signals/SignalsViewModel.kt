@@ -1085,7 +1085,8 @@ class SignalsViewModel(
         }
 
         viewModelScope.launch {
-            val result = bybitPrivateApiClient.openIsolatedPosition(
+            val useMultiTp = riskSettingsStore.settings.value.autoMultiTpEnabled
+            val result = bybitPrivateApiClient.openIsolatedPositionWithMultiTp(
                 symbol = signal.symbol,
                 direction = signal.direction,
                 leverage = state.leverage,
@@ -1093,6 +1094,10 @@ class SignalsViewModel(
                 entryPrice = signal.entryPrice,
                 stopLossPrice = signal.stopLossPrice,
                 takeProfitPrice = signal.takeProfitPrice,
+                tp1Price = signal.tp1Price,
+                tp2Price = signal.tp2Price,
+                tp3Price = signal.tp3Price,
+                autoMultiTp = useMultiTp,
                 equityUsdt = state.balance.totalEquityUsdt,
                 availableBalanceUsdt = state.balance.availableUsdt,
                 riskPercent = calc.effectiveRiskPercent
@@ -1100,16 +1105,17 @@ class SignalsViewModel(
 
             when (result) {
                 is BybitApiResult.Success -> {
+                    val exec = result.data
                     val now = System.currentTimeMillis()
                     val posEntity = PositionEntity(
-                        id = result.data,
+                        id = exec.orderId,
                         symbol = signal.symbol,
                         baseAsset = signal.baseAsset,
                         direction = signal.direction.name,
                         leverage = state.leverage,
                         marginMode = "Isolated",
                         entryPrice = state.liveTickers[signal.symbol]?.lastPrice ?: signal.entryPrice,
-                        sizeBase = calc.positionSizeBase,
+                        sizeBase = exec.executedQtyBase.takeIf { it > 0.0 } ?: calc.positionSizeBase,
                         marginUsdt = calc.requiredMarginUsdt,
                         stopLossPrice = signal.stopLossPrice ?: 0.0,
                         tp1Price = signal.tp1Price,
@@ -1121,16 +1127,22 @@ class SignalsViewModel(
                         riskRewardRatio = calc.riskRewardRatio,
                         isOpen = true,
                         openedAtMs = now,
-                        tradingMode = activeMode.storageValue
+                        tradingMode = activeMode.storageValue,
+                        autoMultiTpActive = exec.autoMultiTpActive
                     )
                     tradeJournalDao.upsertPosition(posEntity)
                     if (!signal.isManual) {
                         signalInboxStore.markExecuted(signal.symbol, signal.direction.name, now)
                     }
                     val modeSuffix = if (activeMode.isDemo) " [DEMO]" else ""
+                    val tpSuffix = when {
+                        exec.autoMultiTpActive -> " • Auto TP (${exec.placedTpOrderCount}/${exec.plannedTpOrderCount} Limit)"
+                        exec.tpWarning != null -> " • TP warning: ${exec.tpWarning}"
+                        else -> ""
+                    }
                     _uiState.update {
                         it.copy(
-                            actionBanner = "Order Executed$modeSuffix: ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated) • ID ${result.data.take(10)}",
+                            actionBanner = "Order Executed$modeSuffix: ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated)$tpSuffix • ID ${exec.orderId.take(10)}",
                             actionBannerIsError = false
                         )
                     }
@@ -1199,10 +1211,13 @@ class SignalsViewModel(
                     currentDirection = pos.direction,
                     qtyBase = pos.sizeBase
                 )
-                if (res is BybitApiResult.Success) closedCount++
+                if (res is BybitApiResult.Success) {
+                    closedCount++
+                    runCatching { bybitPrivateApiClient.cancelAllOrders(pos.symbol) }
+                }
             }
             refreshWalletBalance()
-            "Close All executed on $closedCount Bybit Mainnet position(s)."
+            "Close All executed on $closedCount Bybit position(s) (open TP orders cancelled)."
         }
     }
 

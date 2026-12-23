@@ -880,6 +880,8 @@ class PositionsViewModel(
                 )
             ) {
                 is BybitApiResult.Success -> {
+                    // Cancel any remaining reduceOnly TP Limit orders so zero hanging orders remain on Bybit
+                    runCatching { bybitPrivateApiClient.cancelAllOrders(pos.symbol) }
                     delay(350L)
                     val closedPnlRec = when (val pnlRes = bybitPrivateApiClient.getClosedPnl(pos.symbol, limit = 5)) {
                         is BybitApiResult.Success -> pnlRes.data.firstOrNull {

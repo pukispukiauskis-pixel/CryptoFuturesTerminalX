@@ -14,6 +14,7 @@ interface BybitPositionRemoteSource {
     fun hasCredentials(): Boolean
     suspend fun getOpenPositions(): BybitApiResult<List<BybitOpenPosition>>
     suspend fun getClosedPnl(symbol: String, limit: Int = 5): BybitApiResult<List<BybitClosedPnlRecord>>
+    suspend fun cancelAllOrders(symbol: String): BybitApiResult<Unit> = BybitApiResult.Success(Unit)
 }
 
 class BybitApiPositionRemoteSource(
@@ -23,6 +24,8 @@ class BybitApiPositionRemoteSource(
     override suspend fun getOpenPositions(): BybitApiResult<List<BybitOpenPosition>> = client.getOpenPositions()
     override suspend fun getClosedPnl(symbol: String, limit: Int): BybitApiResult<List<BybitClosedPnlRecord>> =
         client.getClosedPnl(symbol = symbol, limit = limit)
+    override suspend fun cancelAllOrders(symbol: String): BybitApiResult<Unit> =
+        client.cancelAllOrders(symbol = symbol)
 }
 
 /**
@@ -174,6 +177,9 @@ class PositionSyncEngine(
         localPos: PositionEntity,
         nowMs: Long
     ): ExchangeClosedNotice {
+        // Cancel any hanging reduceOnly TP Limit orders left on Bybit after SL/manual exchange close
+        runCatching { remoteSource.cancelAllOrders(localPos.symbol) }
+
         val closedPnlList = when (val res = remoteSource.getClosedPnl(localPos.symbol, limit = 5)) {
             is BybitApiResult.Success -> res.data
             else -> emptyList()
@@ -331,7 +337,8 @@ class PositionSyncEngine(
             openedAtMs = existing?.openedAtMs ?: nowMs,
             journalTagsCsv = existing?.journalTagsCsv ?: "",
             journalNote = existing?.journalNote ?: "",
-            tradingMode = tradingMode.storageValue
+            tradingMode = tradingMode.storageValue,
+            autoMultiTpActive = existing?.autoMultiTpActive ?: false
         )
     }
 

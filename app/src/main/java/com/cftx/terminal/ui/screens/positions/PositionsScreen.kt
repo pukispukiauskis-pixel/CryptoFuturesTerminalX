@@ -729,6 +729,39 @@ private fun ActivePositionControlCard(
         HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
         Spacer(modifier = Modifier.height(10.dp))
 
+        // TP Plan Header + Auto TP Active Badge
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "TAKE-PROFIT PLAN",
+                color = CftxColors.TextSecondary,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.7.sp
+            )
+            if (position.autoMultiTpActive) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(CftxColors.LongGreenSurface)
+                        .border(1.dp, CftxColors.LongGreenBorder, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = "AUTO TP ACTIVE",
+                        color = CftxColors.LongGreen,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.5.sp
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(7.dp))
+
         // TP1 / TP2 / TP3 Plan (50% / 30% / 20%)
         TpPlanRow(
             label = "TP1: 50% at $${formatPrice(position.tp1Price)}",
