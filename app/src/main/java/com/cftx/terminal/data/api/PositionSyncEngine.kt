@@ -205,9 +205,13 @@ class PositionSyncEngine(
         val pendingEntryOrders = allOpenOrders.filter {
             !it.reduceOnly && it.orderType.equals("Limit", ignoreCase = true)
         }
-        val activeTpOrderSymbols = allOpenOrders
+        // Key active reduceOnly TP Limit orders by (symbol, closedPositionDirection) so Hedge Mode LONG & SHORT never collide
+        val activeTpOrderKeys = allOpenOrders
             .filter { it.reduceOnly && it.orderType.equals("Limit", ignoreCase = true) }
-            .map { it.symbol.trim().uppercase(Locale.US) }
+            .map { order ->
+                val targetDirection = if (order.side.equals("Sell", ignoreCase = true)) "LONG" else "SHORT"
+                positionKey(order.symbol, targetDirection)
+            }
             .toSet()
 
         val savedPendingPlans = pendingPlanStore?.getPlansForMode(tradingMode).orEmpty()
@@ -226,7 +230,7 @@ class PositionSyncEngine(
             }
         }
 
-        // 2. Upsert all live Bybit open positions, place deferred Multi-TP for newly filled Maker entries,
+        // 2. Upsert all live Bybit open positions, place deferred Multi-TP for fully filled Maker entries,
         //    and detect TP1 ~45-55% size drop for Auto SL -> Breakeven.
         for (remote in liveRemotePositions) {
             val key = positionKey(remote.symbol, remote.direction)
@@ -236,11 +240,20 @@ class PositionSyncEngine(
             var markTp1Hit = existing?.tp1Hit ?: false
             var autoMultiTpActiveOverride: Boolean? = null
 
-            // Deferred Auto Multi-TP: only runs when a Limit (Maker) entry just filled into an open position
-            // and no reduceOnly TP Limit orders exist on Bybit yet.
-            if (pendingPlan != null) {
-                val symUpper = remote.symbol.trim().uppercase(Locale.US)
-                val alreadyHasExchangeTps = symUpper in activeTpOrderSymbols
+            // Check whether a Maker Limit entry order for this position is still partially filling on the book.
+            // While stillFilling == true, hold off deferred Multi-TP and keep the pending plan intact so the
+            // remaining unfilled tail is NEVER left without TP coverage and initialSizeBase tracks full fill.
+            val stillFillingLimitEntry = openOrdersFetchedCleanly && pendingPlan != null &&
+                pendingEntryOrders.any { order ->
+                    order.orderId == pendingPlan.orderId ||
+                        (pendingPlan.orderLinkId.isNotBlank() && order.orderLinkId == pendingPlan.orderLinkId) ||
+                        positionKey(order.symbol, order.direction) == key
+                }
+
+            // Deferred Auto Multi-TP: ONLY execute after /v5/order/realtime succeeded cleanly AND the entry
+            // Limit order is no longer resting (fully filled or remainder cancelled), and no reduceOnly TP orders exist.
+            if (pendingPlan != null && openOrdersFetchedCleanly && !stillFillingLimitEntry) {
+                val alreadyHasExchangeTps = key in activeTpOrderKeys
                 val alreadyMarkedActive = existing?.autoMultiTpActive == true
                 if (pendingPlan.autoMultiTpEnabled &&
                     !alreadyHasExchangeTps &&
@@ -273,7 +286,7 @@ class PositionSyncEngine(
                 pendingPlanStore?.removePlan(remote.symbol, remote.direction, tradingMode)
             }
 
-            if (autoBreakevenAfterTp1Enabled && existing != null && !existing.tp1Hit) {
+            if (autoBreakevenAfterTp1Enabled && !stillFillingLimitEntry && existing != null && !existing.tp1Hit) {
                 val referenceInitial = existing.initialSizeBase.takeIf { it > 0.0 } ?: existing.sizeBase
                 if (isTp1ReductionDetected(referenceInitial, remote.sizeBase)) {
                     val beSl = calculateBreakevenSlWithFeeBuffer(
@@ -552,9 +565,11 @@ class PositionSyncEngine(
         val riskUsdt = riskDist * remote.sizeBase
         val equity = equityUsdtHint.takeIf { it > 0.0 } ?: 10_000.0
         val riskPct = (riskUsdt / equity) * 100.0
-        val preservedInitialSize = existing?.initialSizeBase?.takeIf { it > 0.0 }
-            ?: existing?.sizeBase?.takeIf { it > 0.0 }
-            ?: remote.sizeBase
+            val preservedInitialSize = maxOf(
+                existing?.initialSizeBase?.takeIf { it > 0.0 } ?: 0.0,
+                existing?.sizeBase?.takeIf { it > 0.0 } ?: 0.0,
+                remote.sizeBase
+            )
 
         return PositionEntity(
             id = existing?.takeIf {

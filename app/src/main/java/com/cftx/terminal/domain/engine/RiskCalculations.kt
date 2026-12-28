@@ -346,9 +346,12 @@ object RiskCalculations {
             else -> null
         }
 
+        // Compute fees on the exact qtyStep-quantized notional & risk (falling back to raw if quantized qty == 0)
+        val feeNotional = if (effectiveQtyForExchangeCheck > 0.0) effectiveNotionalForExchangeCheck else notional
+        val feeRiskAmount = if (effectiveQtyForExchangeCheck > 0.0) effectiveQtyForExchangeCheck * stopDistance else riskAmount
         val feeEstimate = calculateFeeEstimate(
-            notionalValueUsdt = notional,
-            riskAmountUsdt = riskAmount,
+            notionalValueUsdt = feeNotional,
+            riskAmountUsdt = feeRiskAmount,
             entryOrderType = input.entryOrderType,
             maxFeeToRiskPercent = input.maxFeeToRiskPercent
         )

@@ -10,6 +10,7 @@ import java.util.Locale
 
 data class PendingLimitOrderPlan(
     val orderId: String,
+    val orderLinkId: String = "",
     val symbol: String,
     val baseAsset: String,
     val direction: String,
@@ -105,6 +106,7 @@ class PendingLimitOrderStore(context: Context) : PendingLimitPlanStore {
             arr.put(
                 JSONObject().apply {
                     put("orderId", p.orderId)
+                    put("orderLinkId", p.orderLinkId)
                     put("symbol", p.symbol)
                     put("baseAsset", p.baseAsset)
                     put("direction", p.direction)
@@ -145,6 +147,7 @@ class PendingLimitOrderStore(context: Context) : PendingLimitPlanStore {
                 result.add(
                     PendingLimitOrderPlan(
                         orderId = orderId,
+                        orderLinkId = o.optString("orderLinkId", ""),
                         symbol = symbol,
                         baseAsset = o.optString("baseAsset", symbol.removeSuffix("USDT")),
                         direction = o.optString("direction", "LONG"),

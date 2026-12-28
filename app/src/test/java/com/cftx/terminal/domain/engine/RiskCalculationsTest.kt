@@ -454,4 +454,30 @@ class RiskCalculationsTest {
         assertTrue(makerOnePctSl.isFeeAcceptable)
         assertTrue(makerOnePctSl.canConfirm)
     }
+
+    @Test
+    fun feeGuard_usesQtyStepQuantizedOrderQuantityForUsdtFeeAmounts() {
+        // XRPUSDT (qtyStep = 1.0): $100 equity, 1% risk ($1.00), entry = $2.40, SL = $2.364 (1.5% -> dist = $0.036)
+        // Raw qty = 27.777 XRP -> quantized qtyStep = 27 XRP -> effectiveNotional = 27 * 2.40 = $64.80
+        // Maker worst-case SL fee = $64.80 * 0.00075 = $0.0486 (NOT unrounded $66.67 * 0.00075 = $0.0500)
+        val eval = RiskCalculations.evaluateIsolatedTrade(
+            IsolatedFuturesInput(
+                equityUsdt = 100.0,
+                availableBalanceUsdt = 100.0,
+                riskPercent = 1.0,
+                entryPrice = 2.40,
+                stopLossPrice = 2.364,
+                takeProfitPrice = 2.49,
+                leverage = 5,
+                direction = TradeDirection.LONG,
+                symbol = "XRPUSDT",
+                entryOrderType = EntryOrderType.LIMIT_MAKER
+            )
+        )
+        assertEquals(64.80 * 0.0004, eval.estimatedTpFeeUsdt, 0.00001)
+        assertEquals(64.80 * 0.00075, eval.worstCaseSlFeeUsdt, 0.00001)
+        assertEquals(5.0, eval.feeToRiskPercent, 0.01)
+        assertTrue(eval.isFeeAcceptable)
+        assertTrue(eval.canConfirm)
+    }
 }

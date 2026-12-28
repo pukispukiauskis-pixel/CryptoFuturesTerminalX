@@ -333,7 +333,13 @@ class PositionsViewModel(
                 val changed = mode != _uiState.value.tradingMode
                 if (changed) {
                     rawWalletSnapshot = RawWalletSnapshot()
-                    _uiState.update { it.copy(tradingMode = mode, statusBanner = null) }
+                    _uiState.update {
+                        it.copy(
+                            tradingMode = mode,
+                            pendingLimitOrders = emptyList(),
+                            statusBanner = null
+                        )
+                    }
                     applyEffectiveBalance()
                     syncAccountAndPositionsFromBybit(showFeedbackIfSynced = false)
                 } else {
@@ -369,13 +375,12 @@ class PositionsViewModel(
     private fun syncAccountAndPositionsFromBybit(showFeedbackIfSynced: Boolean = false) {
         viewModelScope.launch {
             if (!bybitPrivateApiClient.hasCredentials()) {
-                if (showFeedbackIfSynced) {
-                    _uiState.update {
-                        it.copy(
-                            statusBanner = bybitPrivateApiClient.missingKeysResult().message,
-                            statusBannerIsError = false
-                        )
-                    }
+                _uiState.update { state ->
+                    state.copy(
+                        pendingLimitOrders = emptyList(),
+                        statusBanner = if (showFeedbackIfSynced) bybitPrivateApiClient.missingKeysResult().message else state.statusBanner,
+                        statusBannerIsError = if (showFeedbackIfSynced) false else state.statusBannerIsError
+                    )
                 }
                 return@launch
             }
@@ -437,10 +442,11 @@ class PositionsViewModel(
                                 report.deferredTpPlaced.forEach { add(it.formatBanner()) }
                                 report.breakevenMoved.forEach { add(it.formatBanner()) }
                             }
+                            val hasDeferredTpWarning = report.deferredTpPlaced.any { it.warning != null }
                             _uiState.update {
                                 it.copy(
                                     statusBanner = parts.joinToString("\n"),
-                                    statusBannerIsError = false
+                                    statusBannerIsError = hasDeferredTpWarning
                                 )
                             }
                         }

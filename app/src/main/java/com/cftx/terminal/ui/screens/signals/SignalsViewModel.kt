@@ -572,13 +572,18 @@ class SignalsViewModel(
             targetRr = targetRr,
             symbol = symbol
         )
+        val slBasisDisplay = if (levels.slFloorApplied && levels.appliedFloorPercent != null) {
+            "ATR → Min ${"%.1f".format(java.util.Locale.US, levels.appliedFloorPercent)}% SL"
+        } else {
+            slBasis.label
+        }
         return SniperSignal(
             id = "manual_${symbol}_${direction.name}",
             symbol = symbol,
             baseAsset = symbol.removeSuffix("USDT"),
             direction = direction,
             marginMode = "Isolated",
-            strategyName = "Manual Trade (${slBasis.label} • 1:${"%.1f".format(targetRr)})",
+            strategyName = "Manual Trade ($slBasisDisplay • 1:${"%.1f".format(java.util.Locale.US, targetRr)})",
             entryPrice = entryPrice,
             stopLossPrice = levels.stopLossPrice,
             takeProfitPrice = levels.tp2Price,
@@ -1159,6 +1164,7 @@ class SignalsViewModel(
                             pendingLimitOrderStore.upsertPlan(
                                 PendingLimitOrderPlan(
                                     orderId = exec.orderId,
+                                    orderLinkId = exec.orderLinkId,
                                     symbol = signal.symbol,
                                     baseAsset = signal.baseAsset,
                                     direction = signal.direction.name,

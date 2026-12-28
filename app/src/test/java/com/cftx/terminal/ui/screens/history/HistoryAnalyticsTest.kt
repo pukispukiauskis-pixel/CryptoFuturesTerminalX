@@ -4,6 +4,7 @@ import com.cftx.terminal.data.local.BackupCodec
 import com.cftx.terminal.data.local.PositionEntity
 import com.cftx.terminal.data.local.RiskSettings
 import com.cftx.terminal.data.local.TradeJournalEntity
+import com.cftx.terminal.domain.engine.EntryOrderType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -118,6 +119,27 @@ class HistoryAnalyticsTest {
         assertEquals(1, decoded.positions.size)
         assertEquals("bk1", decoded.positions.first().id)
         assertEquals(1, decoded.journals.size)
+
+        // Legacy backup JSON without entryOrderType field decodes cleanly with LIMIT_MAKER default
+        val legacyJson = """
+            {
+              "app": "Crypto Futures Terminal X",
+              "schemaVersion": 1,
+              "exportedAtMs": 1700000000000,
+              "riskSettings": {
+                "defaultRiskPercent": 1.0,
+                "defaultLeverage": 5,
+                "maxLeverage": 20,
+                "marginMode": "Isolated",
+                "blockUnsafeLiquidation": true,
+                "strategyMode": "STRICT"
+              },
+              "positions": [],
+              "journals": []
+            }
+        """.trimIndent()
+        val legacyDecoded = BackupCodec.decodeJsonBackup(legacyJson).getOrThrow()
+        assertEquals(EntryOrderType.LIMIT_MAKER, legacyDecoded.riskSettings.entryOrderType)
     }
 
     private fun closedTrade(

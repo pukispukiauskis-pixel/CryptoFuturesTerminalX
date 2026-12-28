@@ -131,6 +131,7 @@ data class MultiTpPlacementResult(
 
 data class OpenPositionExecutionResult(
     val orderId: String,
+    val orderLinkId: String = "",
     val placedTpOrderCount: Int = 0,
     val plannedTpOrderCount: Int = 0,
     val autoMultiTpActive: Boolean = false,
@@ -643,12 +644,14 @@ class BybitPrivateApiClient(
             is BybitApiResult.Success -> {
                 val orderId = res.data.optJSONObject("result")?.optString("orderId", "").orEmpty()
                     .ifBlank { "SUBMITTED" }
+                val finalOrderLinkId = "${entryLinkId}_$resolvedPositionIdx".take(36)
 
                 // For Limit (Maker) entries, NEVER place reduceOnly TP orders until the position fills on Bybit!
                 if (isMakerLimit) {
                     return@withContext BybitApiResult.Success(
                         OpenPositionExecutionResult(
                             orderId = orderId,
+                            orderLinkId = finalOrderLinkId,
                             placedTpOrderCount = 0,
                             plannedTpOrderCount = if (useMultiTp) multiTpPlan?.legs?.size ?: 0 else 0,
                             autoMultiTpActive = false,
@@ -664,6 +667,7 @@ class BybitPrivateApiClient(
                     return@withContext BybitApiResult.Success(
                         OpenPositionExecutionResult(
                             orderId = orderId,
+                            orderLinkId = finalOrderLinkId,
                             placedTpOrderCount = 0,
                             plannedTpOrderCount = 0,
                             autoMultiTpActive = false,
@@ -685,6 +689,7 @@ class BybitPrivateApiClient(
                 BybitApiResult.Success(
                     OpenPositionExecutionResult(
                         orderId = orderId,
+                        orderLinkId = finalOrderLinkId,
                         placedTpOrderCount = tpOutcome.placedCount,
                         plannedTpOrderCount = tpOutcome.plannedCount,
                         autoMultiTpActive = tpOutcome.placedCount > 0,
@@ -1234,13 +1239,20 @@ class BybitPrivateApiClient(
                 return "Order blocked: mandatory Stop-Loss is missing or invalid."
             }
 
-            val notional = qtyBase * entryPrice
+            val quantizedQty = if (symbol.isNotBlank() && qtyBase > 0.0) {
+                val step = MultiTpPlanner.qtyStepForSymbol(symbol)
+                if (step > 0.0) kotlin.math.floor((qtyBase + 1e-12) / step) * step else qtyBase
+            } else {
+                qtyBase
+            }
+            val effectiveQty = if (quantizedQty > 0.0) quantizedQty else qtyBase
+            val notional = effectiveQty * entryPrice
             if (notional < RiskCalculations.BYBIT_MIN_NOTIONAL_USDT) {
                 return "Order blocked: notional ($${"%.2f".format(Locale.US, notional)}) is below Bybit $${"%.0f".format(Locale.US, RiskCalculations.BYBIT_MIN_NOTIONAL_USDT)} minimum."
             }
             val minQty = RiskCalculations.minOrderQtyForSymbol(symbol)
-            if (minQty > 0.0 && qtyBase < minQty) {
-                return "Order blocked: qty ($qtyBase) is below Bybit minOrderQty ($minQty) for $symbol."
+            if (minQty > 0.0 && effectiveQty < minQty - 1e-12) {
+                return "Order blocked: qty ($effectiveQty) is below Bybit minOrderQty ($minQty) for $symbol."
             }
             val requiredMargin = notional / leverage.coerceAtLeast(1).toDouble()
             if (availableBalanceUsdt > 0.0 && requiredMargin > availableBalanceUsdt) {
@@ -1248,7 +1260,7 @@ class BybitPrivateApiClient(
             }
 
             val slDist = kotlin.math.abs(entryPrice - (stopLossPrice ?: entryPrice))
-            val actualRiskAmount = qtyBase * slDist
+            val actualRiskAmount = effectiveQty * slDist
             val feeEstimate = RiskCalculations.calculateFeeEstimate(
                 notionalValueUsdt = notional,
                 riskAmountUsdt = actualRiskAmount,

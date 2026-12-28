@@ -473,6 +473,20 @@ class StrategyEngineTest {
         // SL = 3,000 + 2% (60) = 3,060; TP2 (1:1.5) = 3,000 - 90 = 2,910
         assertEquals(3_060.0, fixedShort.stopLossPrice, 0.01)
         assertEquals(2_910.0, fixedShort.tp2Price, 0.01)
+
+        // Manual ATR on quiet altcoin (SOLUSDT $200, ATR $0.40 -> 1.5*ATR = $0.60 = 0.3%)
+        // expands to 1.5% SL floor ($3.00) and flags slFloorApplied = true for transparent UI display
+        val manualFloored = StrategyEngine.buildManualTradeLevels(
+            entryPrice = 200.0,
+            direction = TradeDirection.LONG,
+            atr14 = 0.40,
+            slBasis = ManualSlBasis.ATR,
+            targetRr = 2.0,
+            symbol = "SOLUSDT"
+        )
+        assertEquals(197.0, manualFloored.stopLossPrice, 0.01)
+        assertTrue(manualFloored.slFloorApplied)
+        assertEquals(1.5, manualFloored.appliedFloorPercent ?: 0.0, 0.01)
     }
 
     private fun buildBalancedLongPullback15mSeries(): List<Candle> {

@@ -502,4 +502,146 @@ class PositionSyncTest {
         engine.syncWithExchange(nowMs = 1_700_000_030_000L, tradingMode = TradingMode.DEMO)
         assertEquals(1, remote.deferredTpPlacedCalls.size)
     }
+
+    @Test
+    fun deferredMultiTp_holdsOffDuringPartialFillAndOpenOrdersErrorThenPlacesForFullQty() = runBlocking {
+        val pendingPlan = PendingLimitOrderPlan(
+            orderId = "maker_pf_202",
+            orderLinkId = "cftx_lmk_pf_0",
+            symbol = "SOLUSDT",
+            baseAsset = "SOL",
+            direction = "LONG",
+            leverage = 5,
+            limitPrice = 200.0,
+            qtyBase = 1.0,
+            marginUsdt = 40.0,
+            stopLossPrice = 197.0,
+            tp1Price = 204.5,
+            tp2Price = 207.5,
+            tp3Price = 212.0,
+            liquidationPrice = 161.0,
+            riskPercent = 1.0,
+            riskAmountUsdt = 3.0,
+            riskRewardRatio = 2.5,
+            autoMultiTpEnabled = true,
+            tradingMode = TradingMode.DEMO.storageValue,
+            createdAtMs = 1_700_000_000_000L
+        )
+        val partiallyFilledOrder = BybitOpenOrder(
+            orderId = "maker_pf_202",
+            orderLinkId = "cftx_lmk_pf_0",
+            symbol = "SOLUSDT",
+            side = "Buy",
+            direction = "LONG",
+            orderType = "Limit",
+            price = 200.0,
+            qty = 1.0,
+            leavesQty = 0.6,
+            timeInForce = "PostOnly",
+            reduceOnly = false,
+            orderStatus = "PartiallyFilled",
+            positionIdx = 0,
+            stopLoss = 197.0,
+            takeProfit = 0.0,
+            createdTimeMs = 1_700_000_000_000L
+        )
+        val partialPos = BybitOpenPosition(
+            symbol = "SOLUSDT", baseAsset = "SOL", direction = "LONG", sizeBase = 0.4,
+            entryPrice = 200.0, leverage = 5, marginMode = "Isolated", marginUsdt = 16.0,
+            liquidationPrice = 161.0, stopLossPrice = 197.0, takeProfitPrice = 0.0, unrealizedPnlUsdt = 0.1
+        )
+
+        val localStore = FakeLocalPositionStore()
+        val planStore = FakePendingLimitPlanStore(listOf(pendingPlan))
+        val remote = FakeBybitRemoteSource(
+            openPositionsResult = BybitApiResult.Success(listOf(partialPos)),
+            openOrdersResult = BybitApiResult.Success(listOf(partiallyFilledOrder))
+        )
+        val engine = PositionSyncEngine(remoteSource = remote, localStore = localStore, pendingPlanStore = planStore)
+
+        // Sync #1: Partial fill (0.4 filled, 0.6 still resting) -> MUST HOLD OFF TP placement & keep plan!
+        engine.syncWithExchange(nowMs = 1_700_000_005_000L, tradingMode = TradingMode.DEMO)
+        assertTrue("Must not place premature TPs during partial fill", remote.deferredTpPlacedCalls.isEmpty())
+        assertEquals(1, planStore.getPlansForMode(TradingMode.DEMO).size)
+
+        // Sync #2: Transient getOpenOrders failure -> MUST NOT blindly place TPs without verifying exchange orders!
+        remote.openOrdersResult = BybitApiResult.ApiError(retCode = 429, message = "Rate limited")
+        engine.syncWithExchange(nowMs = 1_700_000_012_000L, tradingMode = TradingMode.DEMO)
+        assertTrue("Must not place TPs when getOpenOrders failed", remote.deferredTpPlacedCalls.isEmpty())
+        assertEquals(1, planStore.getPlansForMode(TradingMode.DEMO).size)
+
+        // Sync #3: Remaining 0.6 fills -> full 1.0 SOL position, no resting entry order -> places TPs ONCE for full 1.0 SOL!
+        remote.openPositionsResult = BybitApiResult.Success(listOf(partialPos.copy(sizeBase = 1.0, marginUsdt = 40.0)))
+        remote.openOrdersResult = BybitApiResult.Success(emptyList())
+        val reportFull = engine.syncWithExchange(nowMs = 1_700_000_020_000L, tradingMode = TradingMode.DEMO)
+
+        assertEquals(listOf("SOLUSDT" to 1.0), remote.deferredTpPlacedCalls)
+        assertEquals(1, reportFull.deferredTpPlaced.size)
+        assertTrue(planStore.getPlansForMode(TradingMode.DEMO).isEmpty())
+        assertEquals(1.0, localStore.openPositions().first().initialSizeBase, 0.0001)
+    }
+
+    @Test
+    fun deferredMultiTp_isolatesDemoFromLivePrunesExternallyCancelledAndNeverSpamsPartialTpFailure() = runBlocking {
+        val demoPlan = PendingLimitOrderPlan(
+            orderId = "demo_ord_555",
+            orderLinkId = "cftx_lmk_demo",
+            symbol = "ETHUSDT",
+            baseAsset = "ETH",
+            direction = "LONG",
+            leverage = 5,
+            limitPrice = 3200.0,
+            qtyBase = 0.10,
+            marginUsdt = 64.0,
+            stopLossPrice = 3150.0,
+            tp1Price = 3275.0,
+            tp2Price = 3325.0,
+            tp3Price = 3400.0,
+            liquidationPrice = 2580.0,
+            riskPercent = 1.0,
+            riskAmountUsdt = 5.0,
+            riskRewardRatio = 2.5,
+            autoMultiTpEnabled = true,
+            tradingMode = TradingMode.DEMO.storageValue,
+            createdAtMs = 1_700_000_000_000L
+        )
+        val liveEthPos = BybitOpenPosition(
+            symbol = "ETHUSDT", baseAsset = "ETH", direction = "LONG", sizeBase = 0.10,
+            entryPrice = 3200.0, leverage = 5, marginMode = "Isolated", marginUsdt = 64.0,
+            liquidationPrice = 2580.0, stopLossPrice = 3150.0, takeProfitPrice = 0.0, unrealizedPnlUsdt = 0.0
+        )
+
+        val localStore = FakeLocalPositionStore()
+        val planStore = FakePendingLimitPlanStore(listOf(demoPlan))
+        val remote = FakeBybitRemoteSource(
+            openPositionsResult = BybitApiResult.Success(listOf(liveEthPos)),
+            openOrdersResult = BybitApiResult.Success(emptyList()),
+            deferredTpResult = MultiTpPlacementResult(placedCount = 2, plannedCount = 3, warning = "Failed TP3 (110007)")
+        )
+        val engine = PositionSyncEngine(remoteSource = remote, localStore = localStore, pendingPlanStore = planStore)
+
+        // 1) Syncing LIVE mode MUST NOT use DEMO's pending plan!
+        engine.syncWithExchange(nowMs = 1_700_000_005_000L, tradingMode = TradingMode.LIVE)
+        assertTrue("DEMO plan must NEVER place TPs for a LIVE position", remote.deferredTpPlacedCalls.isEmpty())
+        assertEquals(1, planStore.getPlansForMode(TradingMode.DEMO).size)
+
+        // 2) Syncing DEMO mode with partial TP failure (2/3 placed, TP3 failed): warns user & NEVER retries TP1/TP2!
+        val demoReport = engine.syncWithExchange(nowMs = 1_700_000_010_000L, tradingMode = TradingMode.DEMO)
+        assertEquals(1, remote.deferredTpPlacedCalls.size)
+        assertEquals(1, demoReport.deferredTpPlaced.size)
+        assertTrue(demoReport.deferredTpPlaced.first().warning!!.contains("TP3"))
+        assertTrue(planStore.getPlansForMode(TradingMode.DEMO).isEmpty())
+
+        // Subsequent DEMO sync MUST NOT resend TP1/TP2
+        engine.syncWithExchange(nowMs = 1_700_000_020_000L, tradingMode = TradingMode.DEMO)
+        assertEquals(1, remote.deferredTpPlacedCalls.size)
+
+        // 3) Externally cancelled pending order (absent from openOrders & openPositions past 15s grace window) is pruned
+        val cancelledPlan = demoPlan.copy(orderId = "cancelled_on_bybit_web", createdAtMs = 1_700_000_000_000L)
+        planStore.upsertPlan(cancelledPlan)
+        remote.openPositionsResult = BybitApiResult.Success(emptyList())
+        remote.openOrdersResult = BybitApiResult.Success(emptyList())
+        engine.syncWithExchange(nowMs = 1_700_000_030_000L, tradingMode = TradingMode.DEMO)
+        assertTrue("Externally cancelled plan must be pruned after grace window", planStore.getPlansForMode(TradingMode.DEMO).isEmpty())
+    }
 }

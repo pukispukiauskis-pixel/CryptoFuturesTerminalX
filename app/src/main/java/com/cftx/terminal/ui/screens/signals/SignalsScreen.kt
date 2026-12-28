@@ -1020,7 +1020,7 @@ private fun SniperSignalCard(
         val timerColor = if (!signal.isManual && remainingSeconds <= 60) CftxColors.LiqOrange else CftxColors.TextSecondary
         Text(
             text = if (signal.isManual) {
-                "MANUAL TRADE  •  Isolated Futures Entry"
+                signal.strategyName
             } else {
                 "${signal.strategyName}  •  Expires: ${formatCountdown(remainingSeconds)}"
             },

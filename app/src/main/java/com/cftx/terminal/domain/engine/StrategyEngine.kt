@@ -715,12 +715,21 @@ class StrategyEngine {
             symbol: String = ""
         ): ManualTradeLevels {
             val safeEntry = entryPrice.coerceAtLeast(0.0001)
+            var floorApplied = false
+            var floorPercent: Double? = null
             val slDistance = when (slBasis) {
                 ManualSlBasis.ATR -> {
                     val validAtr = atr14?.takeIf { it > 0.0 && !it.isNaN() }
                     val atrSl = if (validAtr != null) SL_ATR_MULT * validAtr else safeEntry * 0.02
                     if (symbol.isNotBlank()) {
-                        max(atrSl, calculateMinimumSlDistance(symbol, safeEntry))
+                        val minDist = calculateMinimumSlDistance(symbol, safeEntry)
+                        if (minDist > atrSl) {
+                            floorApplied = true
+                            floorPercent = minSlFloorRatioForSymbol(symbol) * 100.0
+                            minDist
+                        } else {
+                            atrSl
+                        }
                     } else {
                         atrSl
                     }
@@ -741,13 +750,17 @@ class StrategyEngine {
                     stopLossPrice = (safeEntry - slDistance).coerceAtLeast(safeEntry * 0.05),
                     tp1Price = safeEntry + slDistance * tp1Mult,
                     tp2Price = safeEntry + slDistance * tp2Mult,
-                    tp3Price = safeEntry + slDistance * tp3Mult
+                    tp3Price = safeEntry + slDistance * tp3Mult,
+                    slFloorApplied = floorApplied,
+                    appliedFloorPercent = floorPercent
                 )
                 TradeDirection.SHORT -> ManualTradeLevels(
                     stopLossPrice = safeEntry + slDistance,
                     tp1Price = (safeEntry - slDistance * tp1Mult).coerceAtLeast(safeEntry * 0.05),
                     tp2Price = (safeEntry - slDistance * tp2Mult).coerceAtLeast(safeEntry * 0.05),
-                    tp3Price = (safeEntry - slDistance * tp3Mult).coerceAtLeast(safeEntry * 0.05)
+                    tp3Price = (safeEntry - slDistance * tp3Mult).coerceAtLeast(safeEntry * 0.05),
+                    slFloorApplied = floorApplied,
+                    appliedFloorPercent = floorPercent
                 )
             }
         }
@@ -925,5 +938,7 @@ data class ManualTradeLevels(
     val stopLossPrice: Double,
     val tp1Price: Double,
     val tp2Price: Double,
-    val tp3Price: Double
+    val tp3Price: Double,
+    val slFloorApplied: Boolean = false,
+    val appliedFloorPercent: Double? = null
 )
