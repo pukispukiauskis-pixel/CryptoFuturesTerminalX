@@ -1,7 +1,10 @@
 package com.cftx.terminal.data.api
 
+import com.cftx.terminal.data.local.PendingLimitOrderPlan
+import com.cftx.terminal.data.local.PendingLimitPlanStore
 import com.cftx.terminal.data.local.PositionEntity
 import com.cftx.terminal.data.local.TradeJournalEntity
+import com.cftx.terminal.data.local.TradingMode
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -37,14 +40,43 @@ class PositionSyncTest {
         fun closedPositions(): List<PositionEntity> = positions.values.filter { !it.isOpen }
     }
 
+    private class FakePendingLimitPlanStore(
+        initialPlans: List<PendingLimitOrderPlan> = emptyList()
+    ) : PendingLimitPlanStore {
+        val plans = initialPlans.toMutableList()
+
+        override fun getPlansForMode(tradingMode: TradingMode): List<PendingLimitOrderPlan> =
+            plans.filter { it.tradingMode.equals(tradingMode.storageValue, ignoreCase = true) }
+
+        override fun upsertPlan(plan: PendingLimitOrderPlan) {
+            plans.removeAll { it.orderId == plan.orderId }
+            plans.add(plan)
+        }
+
+        override fun removePlanByOrderId(orderId: String) {
+            plans.removeAll { it.orderId == orderId }
+        }
+
+        override fun removePlan(symbol: String, direction: String, tradingMode: TradingMode) {
+            plans.removeAll {
+                it.symbol.equals(symbol, ignoreCase = true) &&
+                    it.direction.equals(direction, ignoreCase = true) &&
+                    it.tradingMode.equals(tradingMode.storageValue, ignoreCase = true)
+            }
+        }
+    }
+
     private class FakeBybitRemoteSource(
         var hasCreds: Boolean = true,
         var openPositionsResult: BybitApiResult<List<BybitOpenPosition>> = BybitApiResult.Success(emptyList()),
         var closedPnlBySymbol: Map<String, BybitApiResult<List<BybitClosedPnlRecord>>> = emptyMap(),
-        var setTradingStopResult: BybitApiResult<Unit> = BybitApiResult.Success(Unit)
+        var openOrdersResult: BybitApiResult<List<BybitOpenOrder>> = BybitApiResult.Success(emptyList()),
+        var setTradingStopResult: BybitApiResult<Unit> = BybitApiResult.Success(Unit),
+        var deferredTpResult: MultiTpPlacementResult = MultiTpPlacementResult(placedCount = 3, plannedCount = 3, warning = null)
     ) : BybitPositionRemoteSource {
         val closedPnlQueriedSymbols = mutableListOf<String>()
         val tradingStopsUpdated = mutableListOf<Triple<String, Double, String>>()
+        val deferredTpPlacedCalls = mutableListOf<Pair<String, Double>>()
 
         override fun hasCredentials(): Boolean = hasCreds
 
@@ -53,6 +85,20 @@ class PositionSyncTest {
         override suspend fun getClosedPnl(symbol: String, limit: Int): BybitApiResult<List<BybitClosedPnlRecord>> {
             closedPnlQueriedSymbols.add(symbol)
             return closedPnlBySymbol[symbol] ?: BybitApiResult.Success(emptyList())
+        }
+
+        override suspend fun getOpenOrders(symbol: String?): BybitApiResult<List<BybitOpenOrder>> = openOrdersResult
+
+        override suspend fun placeDeferredMultiTp(
+            symbol: String,
+            direction: String,
+            totalQtyBase: Double,
+            tp1Price: Double,
+            tp2Price: Double,
+            tp3Price: Double
+        ): MultiTpPlacementResult {
+            deferredTpPlacedCalls.add(symbol to totalQtyBase)
+            return deferredTpResult
         }
 
         override suspend fun setTradingStop(
@@ -353,5 +399,107 @@ class PositionSyncTest {
         engine.syncWithExchange(autoBreakevenAfterTp1Enabled = true)
         engine.syncWithExchange(autoBreakevenAfterTp1Enabled = true)
         assertEquals(1, remote.tradingStopsUpdated.size)
+    }
+
+    @Test
+    fun deferredMultiTp_onlyPlacesTpOrdersAfterLimitMakerEntryFillsIntoPosition() = runBlocking {
+        val pendingPlan = PendingLimitOrderPlan(
+            orderId = "maker_ord_101",
+            symbol = "SOLUSDT",
+            baseAsset = "SOL",
+            direction = "LONG",
+            leverage = 5,
+            limitPrice = 200.0,
+            qtyBase = 1.0,
+            marginUsdt = 40.0,
+            stopLossPrice = 197.0,
+            tp1Price = 204.5,
+            tp2Price = 207.5,
+            tp3Price = 212.0,
+            liquidationPrice = 161.0,
+            riskPercent = 1.0,
+            riskAmountUsdt = 3.0,
+            riskRewardRatio = 2.5,
+            autoMultiTpEnabled = true,
+            tradingMode = TradingMode.DEMO.storageValue,
+            createdAtMs = 1_700_000_000_000L
+        )
+        val pendingOrderOnExchange = BybitOpenOrder(
+            orderId = "maker_ord_101",
+            orderLinkId = "cftx_lmk_1",
+            symbol = "SOLUSDT",
+            side = "Buy",
+            direction = "LONG",
+            orderType = "Limit",
+            price = 200.0,
+            qty = 1.0,
+            leavesQty = 1.0,
+            timeInForce = "PostOnly",
+            reduceOnly = false,
+            orderStatus = "New",
+            positionIdx = 0,
+            stopLoss = 197.0,
+            takeProfit = 0.0,
+            createdTimeMs = 1_700_000_000_000L
+        )
+
+        val localStore = FakeLocalPositionStore()
+        val planStore = FakePendingLimitPlanStore(listOf(pendingPlan))
+        val remote = FakeBybitRemoteSource(
+            openPositionsResult = BybitApiResult.Success(emptyList()),
+            openOrdersResult = BybitApiResult.Success(listOf(pendingOrderOnExchange))
+        )
+        val engine = PositionSyncEngine(remoteSource = remote, localStore = localStore, pendingPlanStore = planStore)
+
+        // Sync #1: Order is still resting on book (no open position yet) -> MUST NOT place TP orders
+        val report1 = engine.syncWithExchange(
+            nowMs = 1_700_000_005_000L,
+            tradingMode = TradingMode.DEMO
+        )
+        assertEquals(0, report1.syncedOpenCount)
+        assertEquals(1, report1.pendingLimitOrders.size)
+        assertTrue(remote.deferredTpPlacedCalls.isEmpty())
+        assertEquals(1, planStore.getPlansForMode(TradingMode.DEMO).size)
+
+        // Sync #2: Limit order filled! Position is now open on Bybit with no reduceOnly TP orders yet
+        remote.openPositionsResult = BybitApiResult.Success(
+            listOf(
+                BybitOpenPosition(
+                    symbol = "SOLUSDT",
+                    baseAsset = "SOL",
+                    direction = "LONG",
+                    sizeBase = 1.0,
+                    entryPrice = 200.0,
+                    leverage = 5,
+                    marginMode = "Isolated",
+                    marginUsdt = 40.0,
+                    liquidationPrice = 161.0,
+                    stopLossPrice = 197.0,
+                    takeProfitPrice = 0.0,
+                    unrealizedPnlUsdt = 0.2
+                )
+            )
+        )
+        remote.openOrdersResult = BybitApiResult.Success(emptyList())
+
+        val report2 = engine.syncWithExchange(
+            nowMs = 1_700_000_020_000L,
+            tradingMode = TradingMode.DEMO
+        )
+        assertEquals(1, report2.syncedOpenCount)
+        assertEquals(listOf("SOLUSDT" to 1.0), remote.deferredTpPlacedCalls)
+        assertEquals(1, report2.deferredTpPlaced.size)
+        assertTrue(report2.deferredTpPlaced.first().formatBanner().contains("Auto Multi-TP (3/3 Limit)"))
+        assertTrue(planStore.getPlansForMode(TradingMode.DEMO).isEmpty())
+
+        val savedPos = localStore.openPositions().first()
+        assertTrue(savedPos.autoMultiTpActive)
+        assertEquals(204.5, savedPos.tp1Price, 0.001)
+        assertEquals(207.5, savedPos.tp2Price, 0.001)
+        assertEquals(212.0, savedPos.tp3Price, 0.001)
+
+        // Sync #3: Subsequent sync MUST NOT duplicate TP orders
+        engine.syncWithExchange(nowMs = 1_700_000_030_000L, tradingMode = TradingMode.DEMO)
+        assertEquals(1, remote.deferredTpPlacedCalls.size)
     }
 }

@@ -2,6 +2,7 @@ package com.cftx.terminal.domain.engine
 
 import com.cftx.terminal.data.api.Candle
 import com.cftx.terminal.data.local.StrategyFilterMode
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -75,6 +76,7 @@ class StrategyEngine {
         minRiskReward: Double = MIN_PRIMARY_RR,
         btcTrendBias: TrendBias? = null,
         enforceBtcAlignment: Boolean = false,
+        entryOrderType: EntryOrderType = EntryOrderType.LIMIT_MAKER,
         nowMs: Long = System.currentTimeMillis()
     ): PairScanResult {
         return evaluatePairWithMode(
@@ -89,6 +91,7 @@ class StrategyEngine {
             minRiskRewardOverride = minRiskReward,
             btcTrendBias = btcTrendBias,
             enforceBtcAlignment = enforceBtcAlignment,
+            entryOrderType = entryOrderType,
             nowMs = nowMs
         )
     }
@@ -108,6 +111,7 @@ class StrategyEngine {
         minRiskRewardOverride: Double? = null,
         btcTrendBias: TrendBias? = null,
         enforceBtcAlignment: Boolean = false,
+        entryOrderType: EntryOrderType = EntryOrderType.LIMIT_MAKER,
         nowMs: Long = System.currentTimeMillis()
     ): PairScanResult {
         val baseAsset = symbol.removeSuffix("USDT")
@@ -374,9 +378,10 @@ class StrategyEngine {
             )
         }
 
-        // Compute Structural SL behind pullback wick: max(1.5 * ATR, pullbackLow/High ± 0.25 * ATR), capped at 2.2 * ATR
+        // Compute Structural SL behind pullback wick, then enforce minimum SL floor (1.2% BTC/ETH, 1.5% alts)
         val entryPrice = signalCandle.close
-        val slDistance = calculateStructuralSlDistance(
+        val slDistance = calculateEffectiveSlDistance(
+            symbol = symbol,
             entryPrice = entryPrice,
             direction = direction,
             entryAtr = entryAtr,
@@ -405,7 +410,7 @@ class StrategyEngine {
 
         val primaryTarget = if (mode == StrategyFilterMode.STRICT) tp2Price else tp1Price
         val primaryRr = RiskCalculations.calculateRiskRewardRatio(entryPrice, stopLossPrice, primaryTarget)
-        if (primaryRr < minRr) {
+        if (primaryRr < minRr - 1e-6) {
             return PairScanResult(
                 symbol = symbol,
                 baseAsset = baseAsset,
@@ -434,7 +439,9 @@ class StrategyEngine {
                 stopLossPrice = stopLossPrice,
                 takeProfitPrice = headlineTp,
                 leverage = leverage,
-                direction = direction
+                direction = direction,
+                symbol = symbol,
+                entryOrderType = entryOrderType
             )
         )
 
@@ -451,6 +458,23 @@ class StrategyEngine {
                 atr14_1h = entryAtr,
                 signal = null,
                 statusNote = "Rejected: unsafe isolated liquidation at ${leverage}X",
+                filterMode = mode
+            )
+        }
+
+        if (!riskCheck.isFeeAcceptable) {
+            return PairScanResult(
+                symbol = symbol,
+                baseAsset = baseAsset,
+                lastClose1h = signalCandle.close,
+                trend4h = trendBias,
+                adx4h = trendAdx,
+                ema200_4h = trendEma,
+                ema50_1h = entryEma,
+                rsi14_1h = entryRsi,
+                atr14_1h = entryAtr,
+                signal = null,
+                statusNote = "Rejected: ${riskCheck.feeWarning ?: "Fee too high relative to risk"}",
                 filterMode = mode
             )
         }
@@ -532,10 +556,52 @@ class StrategyEngine {
         const val STRUCTURAL_SL_MAX_ATR_MULT = 2.2
 
         const val SL_ATR_MULT = 1.5
+        const val MIN_SL_FLOOR_MAJOR_RATIO = 0.012 // 1.2% for BTCUSDT & ETHUSDT
+        const val MIN_SL_FLOOR_ALT_RATIO = 0.015   // 1.5% for all other altcoins
         const val TP1_RR = 1.5
         const val TP2_RR = 2.5
         const val TP3_RR = 4.0
         const val MIN_PRIMARY_RR = 2.0
+
+        /**
+         * Returns the minimum SL distance ratio from entry price:
+         * 1.2% for BTCUSDT and ETHUSDT, 1.5% for all other altcoins.
+         */
+        fun minSlFloorRatioForSymbol(symbol: String): Double {
+            val norm = symbol.trim().uppercase(Locale.US)
+            return if (norm == "BTCUSDT" || norm == "ETHUSDT") {
+                MIN_SL_FLOOR_MAJOR_RATIO
+            } else {
+                MIN_SL_FLOOR_ALT_RATIO
+            }
+        }
+
+        fun calculateMinimumSlDistance(symbol: String, entryPrice: Double): Double {
+            if (entryPrice <= 0.0) return 0.0
+            return entryPrice * minSlFloorRatioForSymbol(symbol)
+        }
+
+        /**
+         * Combines Structural SL behind pullback wick with the mandatory minimum SL floor:
+         * `max(structuralSlDistance, minSlFloorDistance)` so quiet-market setups never use
+         * ultra-narrow 0.35%–0.53% stop-losses.
+         */
+        fun calculateEffectiveSlDistance(
+            symbol: String,
+            entryPrice: Double,
+            direction: TradeDirection,
+            entryAtr: Double,
+            pullbackCandles: List<Candle>
+        ): Double {
+            val structural = calculateStructuralSlDistance(
+                entryPrice = entryPrice,
+                direction = direction,
+                entryAtr = entryAtr,
+                pullbackCandles = pullbackCandles
+            )
+            val floor = calculateMinimumSlDistance(symbol, entryPrice)
+            return max(structural, floor)
+        }
 
         /**
          * Computes BTCUSDT higher-timeframe trend bias for altcoin alignment filtering.
@@ -645,13 +711,19 @@ class StrategyEngine {
             direction: TradeDirection,
             atr14: Double?,
             slBasis: ManualSlBasis,
-            targetRr: Double
+            targetRr: Double,
+            symbol: String = ""
         ): ManualTradeLevels {
             val safeEntry = entryPrice.coerceAtLeast(0.0001)
             val slDistance = when (slBasis) {
                 ManualSlBasis.ATR -> {
                     val validAtr = atr14?.takeIf { it > 0.0 && !it.isNaN() }
-                    if (validAtr != null) SL_ATR_MULT * validAtr else safeEntry * 0.02
+                    val atrSl = if (validAtr != null) SL_ATR_MULT * validAtr else safeEntry * 0.02
+                    if (symbol.isNotBlank()) {
+                        max(atrSl, calculateMinimumSlDistance(symbol, safeEntry))
+                    } else {
+                        atrSl
+                    }
                 }
                 else -> {
                     val pct = slBasis.fixedPercent ?: 2.0

@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.cftx.terminal.data.api.BybitApiPositionRemoteSource
 import com.cftx.terminal.data.api.BybitApiResult
 import com.cftx.terminal.data.api.BybitMarketClient
+import com.cftx.terminal.data.api.BybitOpenOrder
 import com.cftx.terminal.data.api.BybitPrivateApiClient
 import com.cftx.terminal.data.api.BybitPublicWebSocket
 import com.cftx.terminal.data.api.Candle
@@ -14,6 +15,8 @@ import com.cftx.terminal.data.api.PositionSyncEngine
 import com.cftx.terminal.data.api.RoomLocalPositionStore
 import com.cftx.terminal.data.local.DemoBalanceCalculator
 import com.cftx.terminal.data.local.DemoBalanceConfig
+import com.cftx.terminal.data.local.PendingLimitOrderPlan
+import com.cftx.terminal.data.local.PendingLimitOrderStore
 import com.cftx.terminal.data.local.PositionEntity
 import com.cftx.terminal.data.local.RawWalletSnapshot
 import com.cftx.terminal.data.local.RiskSettingsStore
@@ -39,6 +42,22 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
+data class PendingLimitOrderUi(
+    val orderId: String,
+    val symbol: String,
+    val baseAsset: String,
+    val direction: String,
+    val leverage: Int?,
+    val limitPrice: Double,
+    val qtyBase: Double,
+    val stopLossPrice: Double,
+    val tp1Price: Double,
+    val tp2Price: Double,
+    val tp3Price: Double,
+    val hasDeferredMultiTp: Boolean,
+    val timeInForce: String
+)
+
 data class PositionsUiState(
     val tradingMode: TradingMode = TradingMode.LIVE,
     val isDemoCapActive: Boolean = false,
@@ -48,6 +67,8 @@ data class PositionsUiState(
     val walletMarginUsdt: Double? = null,
     val todayPnlPercent: Double = 0.0,
     val activePosition: PositionEntity? = null,
+    val pendingLimitOrders: List<PendingLimitOrderUi> = emptyList(),
+    val cancellingOrderId: String? = null,
     val chartSymbol: String = "BTCUSDT",
     val candles1h: List<Candle> = emptyList(),
     val liveUpdatedLastCandle: Candle? = null,
@@ -219,7 +240,8 @@ class PositionsViewModel(
     private val bybitPrivateApiClient: BybitPrivateApiClient,
     private val tradeJournalDao: TradeJournalDao,
     private val tradingModeStore: TradingModeStore,
-    private val riskSettingsStore: RiskSettingsStore
+    private val riskSettingsStore: RiskSettingsStore,
+    private val pendingLimitOrderStore: PendingLimitOrderStore
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -244,7 +266,8 @@ class PositionsViewModel(
     private val positionMutationLock = AtomicBoolean(false)
     private val positionSyncEngine = PositionSyncEngine(
         remoteSource = BybitApiPositionRemoteSource(bybitPrivateApiClient),
-        localStore = RoomLocalPositionStore(tradeJournalDao)
+        localStore = RoomLocalPositionStore(tradeJournalDao),
+        pendingPlanStore = pendingLimitOrderStore
     )
 
     init {
@@ -401,10 +424,17 @@ class PositionsViewModel(
                         tradingMode = activeMode,
                         autoBreakevenAfterTp1Enabled = riskSettingsStore.settings.value.autoBreakevenAfterTp1Enabled
                     )
+                    val savedPlans = pendingLimitOrderStore.getPlansForMode(activeMode)
+                    val mergedPendingOrders = mergePendingOrders(report.pendingLimitOrders, savedPlans)
+                    _uiState.update { it.copy(pendingLimitOrders = mergedPendingOrders) }
+
                     when {
-                        report.closedOnExchange.isNotEmpty() || report.breakevenMoved.isNotEmpty() -> {
+                        report.closedOnExchange.isNotEmpty() ||
+                            report.breakevenMoved.isNotEmpty() ||
+                            report.deferredTpPlaced.isNotEmpty() -> {
                             val parts = buildList {
                                 report.closedOnExchange.forEach { add(it.formatBanner()) }
+                                report.deferredTpPlaced.forEach { add(it.formatBanner()) }
                                 report.breakevenMoved.forEach { add(it.formatBanner()) }
                             }
                             _uiState.update {
@@ -426,10 +456,13 @@ class PositionsViewModel(
                         }
                         showFeedbackIfSynced -> {
                             val envName = if (activeMode.isDemo) "Bybit Demo" else "Bybit Mainnet"
-                            val msg = if (report.syncedOpenCount == 0) {
-                                "Sinchronizuota su $envName: atvirų pozicijų nėra."
-                            } else {
-                                "Sinchronizuota su $envName: ${report.syncedOpenCount} aktyvi pozicija."
+                            val msg = when {
+                                report.syncedOpenCount == 0 && mergedPendingOrders.isNotEmpty() ->
+                                    "Sinchronizuota su $envName: ${mergedPendingOrders.size} laukiantis Limit orderis."
+                                report.syncedOpenCount == 0 ->
+                                    "Sinchronizuota su $envName: atvirų pozicijų nėra."
+                                else ->
+                                    "Sinchronizuota su $envName: ${report.syncedOpenCount} aktyvi pozicija."
                             }
                             _uiState.update {
                                 it.copy(
@@ -1013,13 +1046,102 @@ class PositionsViewModel(
         }
     }
 
+    fun cancelPendingLimitOrder(symbol: String, orderId: String) {
+        if (!bybitPrivateApiClient.hasCredentials()) {
+            _uiState.update {
+                it.copy(
+                    statusBanner = bybitPrivateApiClient.missingKeysResult().message,
+                    statusBannerIsError = true
+                )
+            }
+            return
+        }
+        if (!positionMutationLock.compareAndSet(false, true)) return
+
+        viewModelScope.launch {
+            var triggerPostSync = false
+            _uiState.update {
+                it.copy(
+                    cancellingOrderId = orderId,
+                    statusBanner = "Atšaukiamas Limit orderis $symbol…",
+                    statusBannerIsError = false
+                )
+            }
+            try {
+                syncMutex.withLock {
+                    when (val res = bybitPrivateApiClient.cancelOrder(symbol = symbol, orderId = orderId)) {
+                        is BybitApiResult.Success -> {
+                            pendingLimitOrderStore.removePlanByOrderId(orderId)
+                            _uiState.update { state ->
+                                state.copy(
+                                    pendingLimitOrders = state.pendingLimitOrders.filterNot { it.orderId == orderId },
+                                    statusBanner = "Limit orderis atšauktas ($symbol).",
+                                    statusBannerIsError = false
+                                )
+                            }
+                            triggerPostSync = true
+                        }
+                        is BybitApiResult.MissingApiKeys -> {
+                            _uiState.update { it.copy(statusBanner = res.message, statusBannerIsError = true) }
+                        }
+                        is BybitApiResult.ApiError -> {
+                            _uiState.update {
+                                it.copy(
+                                    statusBanner = "Nepavyko atšaukti Limit orderio: ${res.message}",
+                                    statusBannerIsError = true
+                                )
+                            }
+                        }
+                        is BybitApiResult.SafetyBlocked -> {
+                            _uiState.update { it.copy(statusBanner = res.reason, statusBannerIsError = true) }
+                        }
+                    }
+                }
+            } finally {
+                positionMutationLock.set(false)
+                _uiState.update { it.copy(cancellingOrderId = null) }
+            }
+            if (triggerPostSync) syncAccountAndPositionsFromBybit(showFeedbackIfSynced = false)
+        }
+    }
+
+    private fun mergePendingOrders(
+        exchangeOrders: List<BybitOpenOrder>,
+        savedPlans: List<PendingLimitOrderPlan>
+    ): List<PendingLimitOrderUi> {
+        val plansByOrderId = savedPlans.associateBy { it.orderId }
+        val plansBySymDir = savedPlans.associateBy {
+            "${it.symbol.uppercase(Locale.US)}_${it.direction.uppercase(Locale.US)}"
+        }
+        return exchangeOrders.map { order ->
+            val key = "${order.symbol.uppercase(Locale.US)}_${order.direction.uppercase(Locale.US)}"
+            val plan = plansByOrderId[order.orderId] ?: plansBySymDir[key]
+            PendingLimitOrderUi(
+                orderId = order.orderId,
+                symbol = order.symbol,
+                baseAsset = order.symbol.removeSuffix("USDT"),
+                direction = order.direction,
+                leverage = plan?.leverage,
+                limitPrice = order.price,
+                qtyBase = order.leavesQty.takeIf { it > 0.0 } ?: order.qty,
+                stopLossPrice = order.stopLoss.takeIf { it > 0.0 } ?: (plan?.stopLossPrice ?: 0.0),
+                tp1Price = plan?.tp1Price ?: 0.0,
+                tp2Price = order.takeProfit.takeIf { it > 0.0 } ?: (plan?.tp2Price ?: 0.0),
+                tp3Price = plan?.tp3Price ?: 0.0,
+                hasDeferredMultiTp = plan?.autoMultiTpEnabled == true,
+                timeInForce = order.timeInForce.ifBlank { "PostOnly" }
+            )
+        }
+    }
+
     class Factory(
         private val bybitPublicWebSocket: BybitPublicWebSocket,
         private val bybitMarketClient: BybitMarketClient,
         private val bybitPrivateApiClient: BybitPrivateApiClient,
         private val tradeJournalDao: TradeJournalDao,
         private val tradingModeStore: TradingModeStore,
-        private val riskSettingsStore: RiskSettingsStore
+        private val riskSettingsStore: RiskSettingsStore,
+        private val pendingLimitOrderStore: PendingLimitOrderStore
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1029,7 +1151,8 @@ class PositionsViewModel(
                 bybitPrivateApiClient = bybitPrivateApiClient,
                 tradeJournalDao = tradeJournalDao,
                 tradingModeStore = tradingModeStore,
-                riskSettingsStore = riskSettingsStore
+                riskSettingsStore = riskSettingsStore,
+                pendingLimitOrderStore = pendingLimitOrderStore
             ) as T
         }
     }

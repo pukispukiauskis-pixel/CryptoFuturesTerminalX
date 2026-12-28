@@ -14,6 +14,8 @@ import com.cftx.terminal.data.api.LiveTicker
 import com.cftx.terminal.data.api.WsConnectionStatus
 import com.cftx.terminal.data.local.DemoBalanceCalculator
 import com.cftx.terminal.data.local.DemoBalanceConfig
+import com.cftx.terminal.data.local.PendingLimitOrderPlan
+import com.cftx.terminal.data.local.PendingLimitOrderStore
 import com.cftx.terminal.data.local.PositionEntity
 import com.cftx.terminal.data.local.RawWalletSnapshot
 import com.cftx.terminal.data.local.RiskSettingsStore
@@ -26,6 +28,7 @@ import com.cftx.terminal.data.local.TradingMode
 import com.cftx.terminal.data.local.TradingModeStore
 import com.cftx.terminal.data.local.WatchlistStore
 import com.cftx.terminal.ui.screens.main.SignalSelectionRequest
+import com.cftx.terminal.domain.engine.EntryOrderType
 import com.cftx.terminal.domain.engine.IsolatedFuturesCalculation
 import com.cftx.terminal.domain.engine.IsolatedFuturesInput
 import com.cftx.terminal.domain.engine.ManualSlBasis
@@ -87,6 +90,7 @@ data class SignalsUiState(
     val liveTickers: Map<String, LiveTicker> = emptyMap(),
     val watchlistSymbols: List<String> = emptyList(),
     val strategyMode: StrategyFilterMode = StrategyFilterMode.STRICT,
+    val entryOrderType: EntryOrderType = EntryOrderType.LIMIT_MAKER,
     val showWatchlistDialog: Boolean = false,
     val watchlistSearchQuery: String = "",
     val availableInstruments: List<LinearInstrument> = emptyList(),
@@ -122,6 +126,7 @@ class SignalsViewModel(
     private val riskSettingsStore: RiskSettingsStore,
     private val watchlistStore: WatchlistStore,
     private val signalInboxStore: SignalInboxStore,
+    private val pendingLimitOrderStore: PendingLimitOrderStore,
     private val tradingModeStore: TradingModeStore
 ) : ViewModel() {
 
@@ -141,6 +146,7 @@ class SignalsViewModel(
             demoStartingBalanceUsdt = tradingModeStore.currentDemoBalanceConfig().startingBalanceUsdt,
             watchlistSymbols = watchlistStore.currentSymbols(),
             strategyMode = riskSettingsStore.settings.value.strategyMode,
+            entryOrderType = riskSettingsStore.settings.value.entryOrderType,
             riskPercent = riskSettingsStore.settings.value.defaultRiskPercent,
             leverage = riskSettingsStore.settings.value.defaultLeverage
                 .coerceIn(1, riskSettingsStore.settings.value.maxLeverage)
@@ -563,7 +569,8 @@ class SignalsViewModel(
             direction = direction,
             atr14 = atr14,
             slBasis = slBasis,
-            targetRr = targetRr
+            targetRr = targetRr,
+            symbol = symbol
         )
         return SniperSignal(
             id = "manual_${symbol}_${direction.name}",
@@ -632,11 +639,14 @@ class SignalsViewModel(
 
     private fun observeRiskDefaults() {
         var lastBtcAlignment = riskSettingsStore.settings.value.btcTrendAlignmentEnabled
+        var lastEntryOrderType = riskSettingsStore.settings.value.entryOrderType
         viewModelScope.launch {
             riskSettingsStore.settings.collect { settings ->
                 val modeChanged = settings.strategyMode != _uiState.value.strategyMode
                 val btcAlignChanged = settings.btcTrendAlignmentEnabled != lastBtcAlignment
+                val entryTypeChanged = settings.entryOrderType != lastEntryOrderType
                 lastBtcAlignment = settings.btcTrendAlignmentEnabled
+                lastEntryOrderType = settings.entryOrderType
                 _uiState.update { state ->
                     val targetLev = settings.defaultLeverage.coerceIn(1, settings.maxLeverage)
                     val calc = state.activeSignal?.let {
@@ -646,17 +656,19 @@ class SignalsViewModel(
                             leverage = targetLev,
                             riskPercent = settings.defaultRiskPercent,
                             sizingMode = state.sizingMode,
-                            fixedMarginUsdt = state.fixedMarginUsdt
+                            fixedMarginUsdt = state.fixedMarginUsdt,
+                            entryOrderType = settings.entryOrderType
                         )
                     }
                     state.copy(
                         strategyMode = settings.strategyMode,
+                        entryOrderType = settings.entryOrderType,
                         riskPercent = settings.defaultRiskPercent,
                         leverage = targetLev,
                         calculation = calc
                     )
                 }
-                if (modeChanged || btcAlignChanged) {
+                if (modeChanged || btcAlignChanged || entryTypeChanged) {
                     rejectedSignalKeys.clear()
                     scanMarket(manual = false)
                 }
@@ -849,6 +861,7 @@ class SignalsViewModel(
                             leverage = currentState.leverage,
                             btcTrendBias = btcTrendBias,
                             enforceBtcAlignment = enforceBtcAlignment,
+                            entryOrderType = riskSettings.entryOrderType,
                             nowMs = nowMs
                         )
                     }
@@ -1091,6 +1104,7 @@ class SignalsViewModel(
                 !calc.isLiquidationSafe -> "Order blocked: liquidation price is closer than Stop-Loss. Lower leverage."
                 !calc.hasSufficientMargin -> "Order blocked: required margin exceeds available USDT balance."
                 !calc.meetsExchangeMinimums -> calc.exchangeMinimumWarning ?: "Order blocked: below Bybit minimum order requirements."
+                !calc.isFeeAcceptable -> calc.feeWarning ?: "Fee too high relative to risk"
                 else -> "Order validation failed."
             }
             _uiState.update { it.copy(actionBanner = reason, actionBannerIsError = true) }
@@ -1101,11 +1115,13 @@ class SignalsViewModel(
         if (!orderSubmitLock.compareAndSet(false, true)) return
 
         val activeMode = tradingModeStore.currentMode()
+        val entryType = riskSettingsStore.settings.value.entryOrderType
         val envTag = if (activeMode.isDemo) "Bybit Demo" else "Bybit Mainnet"
+        val typeTag = if (entryType == EntryOrderType.LIMIT_MAKER) "Limit Maker" else "Market"
         _uiState.update {
             it.copy(
                 isSubmittingOrder = true,
-                actionBanner = "Submitting ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated) to $envTag…",
+                actionBanner = "Submitting $typeTag ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated) to $envTag…",
                 actionBannerIsError = false
             )
         }
@@ -1125,6 +1141,7 @@ class SignalsViewModel(
                     tp2Price = signal.tp2Price,
                     tp3Price = signal.tp3Price,
                     autoMultiTp = useMultiTp,
+                    entryOrderType = entryType,
                     equityUsdt = state.balance.totalEquityUsdt,
                     availableBalanceUsdt = state.balance.availableUsdt,
                     riskPercent = calc.effectiveRiskPercent
@@ -1134,50 +1151,95 @@ class SignalsViewModel(
                     is BybitApiResult.Success -> {
                         val exec = result.data
                         val now = System.currentTimeMillis()
-                        val posEntity = PositionEntity(
-                            id = exec.orderId,
-                            symbol = signal.symbol,
-                            baseAsset = signal.baseAsset,
-                            direction = signal.direction.name,
-                            leverage = state.leverage,
-                            marginMode = "Isolated",
-                            entryPrice = state.liveTickers[signal.symbol]?.lastPrice ?: signal.entryPrice,
-                            sizeBase = exec.executedQtyBase.takeIf { it > 0.0 } ?: calc.positionSizeBase,
-                            marginUsdt = calc.requiredMarginUsdt,
-                            stopLossPrice = signal.stopLossPrice ?: 0.0,
-                            tp1Price = signal.tp1Price,
-                            tp2Price = signal.tp2Price,
-                            tp3Price = signal.tp3Price,
-                            liquidationPrice = calc.liquidationPrice,
-                            riskPercent = calc.effectiveRiskPercent,
-                            riskAmountUsdt = calc.riskAmountUsdt,
-                            riskRewardRatio = calc.riskRewardRatio,
-                            isOpen = true,
-                            openedAtMs = now,
-                            tradingMode = activeMode.storageValue,
-                            autoMultiTpActive = exec.autoMultiTpActive,
-                            initialSizeBase = exec.executedQtyBase.takeIf { it > 0.0 } ?: calc.positionSizeBase
-                        )
-                        tradeJournalDao.upsertPosition(posEntity)
-                        if (!signal.isManual) {
-                            signalInboxStore.markExecuted(signal.symbol, signal.direction.name, now)
-                        }
                         val modeSuffix = if (activeMode.isDemo) " [DEMO]" else ""
-                        val hasPartialTpFailure = exec.tpWarning != null
-                        val tpSuffix = when {
-                            hasPartialTpFailure ->
-                                " • ⚠ TP (${exec.placedTpOrderCount}/${exec.plannedTpOrderCount}): ${exec.tpWarning} (SL active)"
-                            exec.autoMultiTpActive ->
-                                " • Auto TP (${exec.placedTpOrderCount}/${exec.plannedTpOrderCount} Limit)"
-                            else -> ""
-                        }
-                        _uiState.update {
-                            it.copy(
-                                actionBanner = "Order Executed$modeSuffix: ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated)$tpSuffix • ID ${exec.orderId.take(10)}",
-                                actionBannerIsError = hasPartialTpFailure
+
+                        if (exec.isPendingLimitEntry) {
+                            // Maker Limit order is resting on the orderbook — do NOT insert an open position yet;
+                            // save deferred Multi-TP plan so PositionSyncEngine places TP1/TP2/TP3 once filled.
+                            pendingLimitOrderStore.upsertPlan(
+                                PendingLimitOrderPlan(
+                                    orderId = exec.orderId,
+                                    symbol = signal.symbol,
+                                    baseAsset = signal.baseAsset,
+                                    direction = signal.direction.name,
+                                    leverage = state.leverage,
+                                    limitPrice = exec.limitEntryPrice.takeIf { it > 0.0 } ?: signal.entryPrice,
+                                    qtyBase = exec.executedQtyBase.takeIf { it > 0.0 } ?: calc.positionSizeBase,
+                                    marginUsdt = calc.requiredMarginUsdt,
+                                    stopLossPrice = signal.stopLossPrice ?: 0.0,
+                                    tp1Price = signal.tp1Price,
+                                    tp2Price = signal.tp2Price,
+                                    tp3Price = signal.tp3Price,
+                                    liquidationPrice = calc.liquidationPrice,
+                                    riskPercent = calc.effectiveRiskPercent,
+                                    riskAmountUsdt = calc.riskAmountUsdt,
+                                    riskRewardRatio = calc.riskRewardRatio,
+                                    autoMultiTpEnabled = useMultiTp,
+                                    positionIdx = exec.resolvedPositionIdx,
+                                    tradingMode = activeMode.storageValue,
+                                    createdAtMs = now
+                                )
                             )
+                            if (!signal.isManual) {
+                                signalInboxStore.markExecuted(signal.symbol, signal.direction.name, now)
+                            }
+                            val priceText = BybitPrivateApiClient.formatOrderPrice(
+                                exec.limitEntryPrice.takeIf { it > 0.0 } ?: signal.entryPrice,
+                                signal.symbol
+                            )
+                            val tpNote = if (useMultiTp) " • Auto TP išstatys užsipildžius" else ""
+                            _uiState.update {
+                                it.copy(
+                                    actionBanner = "Limit (Maker) išstatytas$modeSuffix: ${signal.direction.name} ${signal.symbol} @ $$priceText$tpNote • Valdykite Positions skiltyje",
+                                    actionBannerIsError = false
+                                )
+                            }
+                            refreshWalletBalance()
+                        } else {
+                            val posEntity = PositionEntity(
+                                id = exec.orderId,
+                                symbol = signal.symbol,
+                                baseAsset = signal.baseAsset,
+                                direction = signal.direction.name,
+                                leverage = state.leverage,
+                                marginMode = "Isolated",
+                                entryPrice = state.liveTickers[signal.symbol]?.lastPrice ?: signal.entryPrice,
+                                sizeBase = exec.executedQtyBase.takeIf { it > 0.0 } ?: calc.positionSizeBase,
+                                marginUsdt = calc.requiredMarginUsdt,
+                                stopLossPrice = signal.stopLossPrice ?: 0.0,
+                                tp1Price = signal.tp1Price,
+                                tp2Price = signal.tp2Price,
+                                tp3Price = signal.tp3Price,
+                                liquidationPrice = calc.liquidationPrice,
+                                riskPercent = calc.effectiveRiskPercent,
+                                riskAmountUsdt = calc.riskAmountUsdt,
+                                riskRewardRatio = calc.riskRewardRatio,
+                                isOpen = true,
+                                openedAtMs = now,
+                                tradingMode = activeMode.storageValue,
+                                autoMultiTpActive = exec.autoMultiTpActive,
+                                initialSizeBase = exec.executedQtyBase.takeIf { it > 0.0 } ?: calc.positionSizeBase
+                            )
+                            tradeJournalDao.upsertPosition(posEntity)
+                            if (!signal.isManual) {
+                                signalInboxStore.markExecuted(signal.symbol, signal.direction.name, now)
+                            }
+                            val hasPartialTpFailure = exec.tpWarning != null
+                            val tpSuffix = when {
+                                hasPartialTpFailure ->
+                                    " • ⚠ TP (${exec.placedTpOrderCount}/${exec.plannedTpOrderCount}): ${exec.tpWarning} (SL active)"
+                                exec.autoMultiTpActive ->
+                                    " • Auto TP (${exec.placedTpOrderCount}/${exec.plannedTpOrderCount} Limit)"
+                                else -> ""
+                            }
+                            _uiState.update {
+                                it.copy(
+                                    actionBanner = "Order Executed$modeSuffix: ${signal.direction.name} ${signal.symbol} (${state.leverage}X Isolated)$tpSuffix • ID ${exec.orderId.take(10)}",
+                                    actionBannerIsError = hasPartialTpFailure
+                                )
+                            }
+                            refreshWalletBalance()
                         }
-                        refreshWalletBalance()
                     }
                     is BybitApiResult.MissingApiKeys -> {
                         _uiState.update {
@@ -1323,7 +1385,8 @@ class SignalsViewModel(
         leverage: Int,
         riskPercent: Double,
         sizingMode: PositionSizingMode = PositionSizingMode.RISK_PERCENT,
-        fixedMarginUsdt: Double = 10.0
+        fixedMarginUsdt: Double = 10.0,
+        entryOrderType: EntryOrderType = riskSettingsStore.settings.value.entryOrderType
     ): IsolatedFuturesCalculation {
         val evalEquity = balance.totalEquityUsdt.takeIf { it > 0.0 } ?: 10_000.0
         val evalAvail = balance.availableUsdt.takeIf { it > 0.0 } ?: evalEquity
@@ -1341,7 +1404,8 @@ class SignalsViewModel(
                 maintenanceMarginRate = signal.maintenanceMarginRate,
                 sizingMode = activeSizingMode,
                 fixedMarginUsdt = fixedMarginUsdt,
-                symbol = signal.symbol
+                symbol = signal.symbol,
+                entryOrderType = entryOrderType
             )
         )
     }
@@ -1355,6 +1419,7 @@ class SignalsViewModel(
         private val riskSettingsStore: RiskSettingsStore,
         private val watchlistStore: WatchlistStore,
         private val signalInboxStore: SignalInboxStore,
+        private val pendingLimitOrderStore: PendingLimitOrderStore,
         private val tradingModeStore: TradingModeStore
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
@@ -1368,6 +1433,7 @@ class SignalsViewModel(
                 riskSettingsStore = riskSettingsStore,
                 watchlistStore = watchlistStore,
                 signalInboxStore = signalInboxStore,
+                pendingLimitOrderStore = pendingLimitOrderStore,
                 tradingModeStore = tradingModeStore
             ) as T
         }

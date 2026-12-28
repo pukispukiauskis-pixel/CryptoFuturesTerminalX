@@ -1,6 +1,7 @@
 package com.cftx.terminal.data.api
 
 import com.cftx.terminal.data.local.RiskSettings
+import com.cftx.terminal.domain.engine.EntryOrderType
 import com.cftx.terminal.domain.engine.TradeDirection
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
@@ -561,5 +562,131 @@ class BybitPrivateApiTest {
             ),
             observedPositionIdx
         )
+    }
+
+    @Test
+    fun limitMakerEntry_formatsPostOnlyWithFloorCeilingTickDefersMultiTpAndHandlesPostOnlyReject() = runBlocking {
+        // Tick-safe Maker quantization: LONG -> FLOOR, SHORT -> CEILING
+        assertEquals(90123.4, BybitPrivateApiClient.quantizeMakerEntryPrice(90123.49, TradeDirection.LONG, "BTCUSDT"), 0.0001)
+        assertEquals(90123.5, BybitPrivateApiClient.quantizeMakerEntryPrice(90123.41, TradeDirection.SHORT, "BTCUSDT"), 0.0001)
+        assertEquals(2.4012, BybitPrivateApiClient.quantizeMakerEntryPrice(2.40129, TradeDirection.LONG, "XRPUSDT"), 0.00001)
+        assertEquals(2.4013, BybitPrivateApiClient.quantizeMakerEntryPrice(2.40121, TradeDirection.SHORT, "XRPUSDT"), 0.00001)
+
+        val orderPayloads = mutableListOf<JSONObject>()
+        var rejectPostOnly = false
+
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                val sink = okio.Buffer()
+                req.body?.writeTo(sink)
+                val reqJson = JSONObject(sink.readUtf8().ifBlank { "{}" })
+
+                val respJson = when (path) {
+                    "/v5/account/set-margin-mode", "/v5/position/set-leverage" ->
+                        """{"retCode":0,"retMsg":"OK"}"""
+                    "/v5/order/create" -> {
+                        orderPayloads.add(reqJson)
+                        if (rejectPostOnly) {
+                            """{"retCode":110054,"retMsg":"PostOnly order would take liquidity"}"""
+                        } else {
+                            """{"retCode":0,"retMsg":"OK","result":{"orderId":"maker_ord_777"}}"""
+                        }
+                    }
+                    "/v5/order/cancel" ->
+                        """{"retCode":0,"retMsg":"OK","result":{"orderId":"maker_ord_777"}}"""
+                    else -> """{"retCode":0,"retMsg":"OK"}"""
+                }
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(respJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val client = BybitPrivateApiClient(
+            credentialsProvider = { BybitCredentials("KEY", "SECRET") },
+            riskSettingsProvider = {
+                RiskSettings(
+                    defaultLeverage = 5,
+                    maxLeverage = 20,
+                    autoMultiTpEnabled = true,
+                    entryOrderType = EntryOrderType.LIMIT_MAKER
+                )
+            },
+            baseUrl = "https://api-demo.bybit.com",
+            httpClient = mockHttp
+        )
+
+        // 1. LONG Maker Limit with Auto Multi-TP enabled:
+        //    - Sends ONLY 1 /v5/order/create (Limit, PostOnly, FLOOR price, stopLoss, orderLinkId)
+        //    - Does NOT send any reduceOnly TP orders yet (deferred until fill!)
+        val longRes = client.openIsolatedPositionWithMultiTp(
+            symbol = "SOLUSDT",
+            direction = TradeDirection.LONG,
+            leverage = 5,
+            qtyBase = 1.0,
+            entryPrice = 200.129, // tickSize 0.01 -> FLOOR = 200.12
+            stopLossPrice = 197.0,
+            takeProfitPrice = 207.6,
+            tp1Price = 204.6,
+            tp2Price = 207.6,
+            tp3Price = 212.1,
+            autoMultiTp = true,
+            entryOrderType = EntryOrderType.LIMIT_MAKER,
+            equityUsdt = 1_000.0,
+            availableBalanceUsdt = 1_000.0,
+            riskPercent = 1.0
+        )
+
+        assertTrue("Expected Success, got $longRes", longRes is BybitApiResult.Success)
+        val exec = (longRes as BybitApiResult.Success).data
+        assertTrue(exec.isPendingLimitEntry)
+        assertEquals("maker_ord_777", exec.orderId)
+        assertEquals(200.12, exec.limitEntryPrice, 0.0001)
+        assertEquals(0, exec.placedTpOrderCount)
+        assertEquals(3, exec.plannedTpOrderCount)
+        assertFalse(exec.autoMultiTpActive)
+
+        // Exactly 1 /v5/order/create call (NO premature reduceOnly TP orders!)
+        assertEquals(1, orderPayloads.size)
+        val payload = orderPayloads.first()
+        assertEquals("Limit", payload.getString("orderType"))
+        assertEquals("PostOnly", payload.getString("timeInForce"))
+        assertEquals("200.12", payload.getString("price"))
+        assertEquals("197.00", payload.getString("stopLoss"))
+        assertFalse("Must omit takeProfit when Auto Multi-TP is enabled", payload.has("takeProfit"))
+        assertTrue(payload.getString("orderLinkId").startsWith("cftx_lmk_"))
+
+        // 2. PostOnly rejected when price ran away -> clean friendly ApiError without crash
+        rejectPostOnly = true
+        val rejected = client.openIsolatedPositionWithMultiTp(
+            symbol = "SOLUSDT",
+            direction = TradeDirection.SHORT,
+            leverage = 5,
+            qtyBase = 1.0,
+            entryPrice = 200.121, // tickSize 0.01 -> CEILING = 200.13
+            stopLossPrice = 203.2,
+            takeProfitPrice = 192.6,
+            tp1Price = 195.6,
+            tp2Price = 192.6,
+            tp3Price = 188.1,
+            autoMultiTp = true,
+            entryOrderType = EntryOrderType.LIMIT_MAKER,
+            equityUsdt = 1_000.0,
+            availableBalanceUsdt = 1_000.0,
+            riskPercent = 1.0
+        )
+        assertTrue(rejected is BybitApiResult.ApiError)
+        assertTrue((rejected as BybitApiResult.ApiError).message.contains("PostOnly Limit atmestas"))
+        assertEquals("200.13", orderPayloads.last().getString("price"))
+
+        // 3. Cancel pending order works cleanly
+        val cancelRes = client.cancelOrder("SOLUSDT", "maker_ord_777")
+        assertTrue(cancelRes is BybitApiResult.Success)
     }
 }

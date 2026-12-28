@@ -121,6 +121,7 @@ fun MainTerminalScreen(
                             riskSettingsStore = viewModel.riskSettingsStore,
                             watchlistStore = viewModel.watchlistStore,
                             signalInboxStore = viewModel.signalInboxStore,
+                            pendingLimitOrderStore = viewModel.pendingLimitOrderStore,
                             tradingModeStore = viewModel.tradingModeStore
                         )
                     )
@@ -138,7 +139,8 @@ fun MainTerminalScreen(
                             bybitPrivateApiClient = viewModel.bybitPrivateApiClient,
                             tradeJournalDao = viewModel.tradeJournalDao,
                             tradingModeStore = viewModel.tradingModeStore,
-                            riskSettingsStore = viewModel.riskSettingsStore
+                            riskSettingsStore = viewModel.riskSettingsStore,
+                            pendingLimitOrderStore = viewModel.pendingLimitOrderStore
                         )
                     )
                     PositionsScreen(

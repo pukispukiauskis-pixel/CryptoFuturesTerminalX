@@ -79,6 +79,7 @@ import com.cftx.terminal.data.api.LiveTicker
 import com.cftx.terminal.data.api.WsConnectionStatus
 import com.cftx.terminal.data.local.StrategyFilterMode
 import com.cftx.terminal.data.local.TradingMode
+import com.cftx.terminal.domain.engine.EntryOrderType
 import com.cftx.terminal.domain.engine.IsolatedFuturesCalculation
 import com.cftx.terminal.domain.engine.LiquidationSafety
 import com.cftx.terminal.domain.engine.ManualSlBasis
@@ -225,6 +226,7 @@ fun SignalsScreen(
             SniperSignalCard(
                 signal = activeSignal,
                 tradingMode = uiState.tradingMode,
+                entryOrderType = uiState.entryOrderType,
                 livePrice = livePrice,
                 remainingSeconds = uiState.remainingSeconds,
                 leverage = uiState.leverage,
@@ -905,6 +907,7 @@ private fun BalanceSubMetric(
 private fun SniperSignalCard(
     signal: SniperSignal,
     tradingMode: TradingMode,
+    entryOrderType: EntryOrderType,
     livePrice: Double?,
     remainingSeconds: Int,
     leverage: Int,
@@ -1003,10 +1006,10 @@ private fun SniperSignalCard(
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = signal.marginMode,
-                        color = CftxColors.TextSecondary,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium
+                        text = "${signal.marginMode} • ${entryOrderType.shortLabel}",
+                        color = if (entryOrderType == EntryOrderType.LIMIT_MAKER) CftxColors.LongGreen else CftxColors.TextSecondary,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
             }
@@ -1688,12 +1691,42 @@ private fun SniperSignalCard(
             }
         }
 
-        // Inline validation notice when margin exceeds balance or below Bybit minOrderQty / minNotional
+        // Compact Fee Guard Telemetry Row
+        if (calculation.hasValidStopLoss && calculation.notionalValueUsdt > 0.0) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(CftxColors.InputSurface)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "EST. FEE (${entryOrderType.shortLabel})",
+                    color = CftxColors.TextSecondary,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.4.sp
+                )
+                val feeColor = if (calculation.isFeeAcceptable) CftxColors.LongGreen else CftxColors.ShortRed
+                Text(
+                    text = "TP ~$${"%.3f".format(Locale.US, calculation.estimatedTpFeeUsdt)}  •  SL ~$${"%.3f".format(Locale.US, calculation.worstCaseSlFeeUsdt)} (${"%.1f".format(Locale.US, calculation.feeToRiskPercent)}% risk)",
+                    color = feeColor,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        // Inline validation notice when margin exceeds balance, below Bybit minimums, or Fee > 10% of risk
         val guardNotice = when {
             !calculation.hasValidStopLoss -> "Valid Stop-Loss is required to place order."
             !calculation.isLiquidationSafe -> "Liquidation is closer than Stop-Loss. Lower leverage."
             !calculation.hasSufficientMargin -> "Margin ($${formatPrice(calculation.requiredMarginUsdt)} USDT) exceeds available balance."
             !calculation.meetsExchangeMinimums -> calculation.exchangeMinimumWarning
+            !calculation.isFeeAcceptable -> calculation.feeWarning ?: "Fee too high relative to risk"
             else -> null
         }
         if (guardNotice != null) {
@@ -1758,8 +1791,9 @@ private fun SniperSignalCard(
                 )
             ) {
                 val demoSuffix = if (tradingMode.isDemo) " (DEMO)" else ""
+                val orderTag = if (entryOrderType == EntryOrderType.LIMIT_MAKER) "LIMIT " else ""
                 Text(
-                    text = if (isSubmittingOrder) "SUBMITTING..." else "CONFIRM ${signal.direction.name} (${leverage}X)$demoSuffix",
+                    text = if (isSubmittingOrder) "SUBMITTING..." else "CONFIRM $orderTag${signal.direction.name} (${leverage}X)$demoSuffix",
                     fontSize = 12.sp,
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 0.4.sp,

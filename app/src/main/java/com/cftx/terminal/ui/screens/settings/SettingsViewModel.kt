@@ -24,6 +24,7 @@ import com.cftx.terminal.data.update.ReleaseManifest
 import com.cftx.terminal.data.update.UpdateChecker
 import com.cftx.terminal.data.update.UpdateState
 import com.cftx.terminal.domain.engine.ApiKeyStatus
+import com.cftx.terminal.domain.engine.EntryOrderType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -349,6 +350,10 @@ class SettingsViewModel(
 
     fun setBtcTrendAlignmentEnabled(enabled: Boolean) {
         riskSettingsStore.updateBtcTrendAlignmentEnabled(enabled)
+    }
+
+    fun setEntryOrderType(orderType: EntryOrderType) {
+        riskSettingsStore.updateEntryOrderType(orderType)
     }
 
     fun setBackgroundAlertsEnabled(context: Context, enabled: Boolean) {

@@ -8,6 +8,17 @@ enum class TradeDirection {
     SHORT
 }
 
+enum class EntryOrderType(val displayName: String, val shortLabel: String) {
+    LIMIT_MAKER("Limit (Maker)", "Maker Limit"),
+    MARKET("Market", "Market");
+
+    companion object {
+        fun fromStored(raw: String?): EntryOrderType {
+            return entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: LIMIT_MAKER
+        }
+    }
+}
+
 enum class PositionSizingMode(val label: String) {
     RISK_PERCENT("Risk %"),
     FIXED_USDT("Fixed USDT")
@@ -34,7 +45,17 @@ data class IsolatedFuturesInput(
     val fixedMarginUsdt: Double = 0.0,
     val symbol: String = "",
     val minNotionalUsdt: Double = RiskCalculations.BYBIT_MIN_NOTIONAL_USDT,
-    val minOrderQtyOverride: Double? = null
+    val minOrderQtyOverride: Double? = null,
+    val entryOrderType: EntryOrderType = EntryOrderType.LIMIT_MAKER,
+    val maxFeeToRiskPercent: Double = RiskCalculations.MAX_FEE_TO_RISK_PERCENT
+)
+
+data class FeeEstimate(
+    val estimatedTpFeeUsdt: Double,
+    val worstCaseSlFeeUsdt: Double,
+    val feeToRiskPercent: Double,
+    val isFeeAcceptable: Boolean,
+    val feeWarning: String?
 )
 
 data class IsolatedFuturesCalculation(
@@ -53,7 +74,12 @@ data class IsolatedFuturesCalculation(
     val meetsExchangeMinimums: Boolean,
     val exchangeMinimumWarning: String?,
     val liquidationSafety: LiquidationSafety,
-    val canConfirm: Boolean
+    val canConfirm: Boolean,
+    val estimatedTpFeeUsdt: Double = 0.0,
+    val worstCaseSlFeeUsdt: Double = 0.0,
+    val feeToRiskPercent: Double = 0.0,
+    val isFeeAcceptable: Boolean = true,
+    val feeWarning: String? = null
 )
 
 /**
@@ -67,6 +93,61 @@ object RiskCalculations {
 
     /** Bybit Linear USDT Perpetual minimum notional order value (5 USDT) */
     const val BYBIT_MIN_NOTIONAL_USDT = 5.0
+
+    /** Bybit VIP0 USDT Perpetual Taker fee rate (0.055%) */
+    const val BYBIT_TAKER_FEE_RATE = 0.00055
+
+    /** Bybit VIP0 USDT Perpetual Maker fee rate (0.02%) */
+    const val BYBIT_MAKER_FEE_RATE = 0.0002
+
+    /** Maximum allowable worst-case round-trip fee as a percentage of trade risk */
+    const val MAX_FEE_TO_RISK_PERCENT = 10.0
+
+    /**
+     * Calculates projected round-trip fees for both TP and worst-case SL outcomes:
+     * - MARKET entry: TP = notional * (0.00055 + 0.0002), SL = notional * (0.00055 + 0.00055 = 0.0011)
+     * - LIMIT_MAKER entry: TP = notional * (0.0002 + 0.0002), SL = notional * (0.0002 + 0.00055 = 0.00075)
+     * Blocks trades where worst-case SL fees exceed [maxFeeToRiskPercent]% of trade risk.
+     */
+    fun calculateFeeEstimate(
+        notionalValueUsdt: Double,
+        riskAmountUsdt: Double,
+        entryOrderType: EntryOrderType,
+        maxFeeToRiskPercent: Double = MAX_FEE_TO_RISK_PERCENT
+    ): FeeEstimate {
+        if (notionalValueUsdt <= 0.0 || riskAmountUsdt <= 0.0) {
+            return FeeEstimate(
+                estimatedTpFeeUsdt = 0.0,
+                worstCaseSlFeeUsdt = 0.0,
+                feeToRiskPercent = 0.0,
+                isFeeAcceptable = true,
+                feeWarning = null
+            )
+        }
+
+        val (tpFeeRate, worstSlFeeRate) = when (entryOrderType) {
+            EntryOrderType.MARKET -> (BYBIT_TAKER_FEE_RATE + BYBIT_MAKER_FEE_RATE) to (BYBIT_TAKER_FEE_RATE + BYBIT_TAKER_FEE_RATE)
+            EntryOrderType.LIMIT_MAKER -> (BYBIT_MAKER_FEE_RATE + BYBIT_MAKER_FEE_RATE) to (BYBIT_MAKER_FEE_RATE + BYBIT_TAKER_FEE_RATE)
+        }
+
+        val tpFee = notionalValueUsdt * tpFeeRate
+        val worstSlFee = notionalValueUsdt * worstSlFeeRate
+        val feeToRiskPct = (worstSlFee / riskAmountUsdt) * 100.0
+        val acceptable = feeToRiskPct <= maxFeeToRiskPercent + 1e-9
+        val warning = if (!acceptable) {
+            "Fee too high relative to risk (${"%.1f".format(Locale.US, feeToRiskPct)}% > ${"%.0f".format(Locale.US, maxFeeToRiskPercent)}%)"
+        } else {
+            null
+        }
+
+        return FeeEstimate(
+            estimatedTpFeeUsdt = tpFee,
+            worstCaseSlFeeUsdt = worstSlFee,
+            feeToRiskPercent = feeToRiskPct,
+            isFeeAcceptable = acceptable,
+            feeWarning = warning
+        )
+    }
 
     fun minOrderQtyForSymbol(symbol: String): Double {
         val norm = symbol.trim().uppercase(Locale.US)
@@ -265,7 +346,19 @@ object RiskCalculations {
             else -> null
         }
 
-        val canConfirm = validSl && isLiqSafe && hasMargin && meetsMinimums && qtyBase > 0.0
+        val feeEstimate = calculateFeeEstimate(
+            notionalValueUsdt = notional,
+            riskAmountUsdt = riskAmount,
+            entryOrderType = input.entryOrderType,
+            maxFeeToRiskPercent = input.maxFeeToRiskPercent
+        )
+
+        val canConfirm = validSl &&
+            isLiqSafe &&
+            hasMargin &&
+            meetsMinimums &&
+            feeEstimate.isFeeAcceptable &&
+            qtyBase > 0.0
 
         return IsolatedFuturesCalculation(
             riskAmountUsdt = riskAmount,
@@ -283,7 +376,12 @@ object RiskCalculations {
             meetsExchangeMinimums = meetsMinimums,
             exchangeMinimumWarning = minWarning,
             liquidationSafety = safetyStatus,
-            canConfirm = canConfirm
+            canConfirm = canConfirm,
+            estimatedTpFeeUsdt = feeEstimate.estimatedTpFeeUsdt,
+            worstCaseSlFeeUsdt = feeEstimate.worstCaseSlFeeUsdt,
+            feeToRiskPercent = feeEstimate.feeToRiskPercent,
+            isFeeAcceptable = feeEstimate.isFeeAcceptable,
+            feeWarning = feeEstimate.feeWarning
         )
     }
 }

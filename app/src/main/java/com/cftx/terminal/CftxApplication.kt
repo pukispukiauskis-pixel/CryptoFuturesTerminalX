@@ -7,6 +7,7 @@ import com.cftx.terminal.data.api.BybitPrivateApiClient
 import com.cftx.terminal.data.api.BybitPublicWebSocket
 import com.cftx.terminal.data.api.SecureVaultCredentialsProvider
 import com.cftx.terminal.data.local.CftxDatabase
+import com.cftx.terminal.data.local.PendingLimitOrderStore
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.local.SignalAlertStore
@@ -37,6 +38,9 @@ class CftxApplication : Application() {
         private set
 
     lateinit var signalInboxStore: SignalInboxStore
+        private set
+
+    lateinit var pendingLimitOrderStore: PendingLimitOrderStore
         private set
 
     lateinit var signalNotificationManager: SignalNotificationManager
@@ -74,6 +78,7 @@ class CftxApplication : Application() {
         watchlistStore = WatchlistStore(this)
         signalAlertStore = SignalAlertStore(this)
         signalInboxStore = SignalInboxStore(this)
+        pendingLimitOrderStore = PendingLimitOrderStore(this)
         signalNotificationManager = SignalNotificationManager(this)
         signalNotificationManager.ensureChannel()
         if (signalAlertStore.backgroundAlertsEnabled.value) {

@@ -1,5 +1,6 @@
 package com.cftx.terminal.data.local
 
+import com.cftx.terminal.domain.engine.EntryOrderType
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -81,6 +82,7 @@ object BackupCodec {
                     put("autoMultiTpEnabled", riskSettings.autoMultiTpEnabled)
                     put("autoBreakevenAfterTp1Enabled", riskSettings.autoBreakevenAfterTp1Enabled)
                     put("btcTrendAlignmentEnabled", riskSettings.btcTrendAlignmentEnabled)
+                    put("entryOrderType", riskSettings.entryOrderType.name)
                 }
             )
             put(
@@ -165,7 +167,8 @@ object BackupCodec {
                 strategyMode = StrategyFilterMode.fromStored(rsObj.optString("strategyMode", "")),
                 autoMultiTpEnabled = rsObj.optBoolean("autoMultiTpEnabled", true),
                 autoBreakevenAfterTp1Enabled = rsObj.optBoolean("autoBreakevenAfterTp1Enabled", true),
-                btcTrendAlignmentEnabled = rsObj.optBoolean("btcTrendAlignmentEnabled", true)
+                btcTrendAlignmentEnabled = rsObj.optBoolean("btcTrendAlignmentEnabled", true),
+                entryOrderType = EntryOrderType.fromStored(rsObj.optString("entryOrderType", ""))
             )
         } else {
             RiskSettings()

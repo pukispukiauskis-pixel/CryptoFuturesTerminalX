@@ -1,6 +1,7 @@
 package com.cftx.terminal.data.local
 
 import android.content.Context
+import com.cftx.terminal.domain.engine.EntryOrderType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,7 +26,8 @@ data class RiskSettings(
     val strategyMode: StrategyFilterMode = StrategyFilterMode.STRICT,
     val autoMultiTpEnabled: Boolean = true,
     val autoBreakevenAfterTp1Enabled: Boolean = true,
-    val btcTrendAlignmentEnabled: Boolean = true
+    val btcTrendAlignmentEnabled: Boolean = true,
+    val entryOrderType: EntryOrderType = EntryOrderType.LIMIT_MAKER
 )
 
 /**
@@ -90,6 +92,11 @@ class RiskSettingsStore(context: Context) {
         _settings.value = _settings.value.copy(btcTrendAlignmentEnabled = enabled)
     }
 
+    fun updateEntryOrderType(orderType: EntryOrderType) {
+        prefs.edit().putString(KEY_ENTRY_ORDER_TYPE, orderType.name).apply()
+        _settings.value = _settings.value.copy(entryOrderType = orderType)
+    }
+
     fun applyAll(newSettings: RiskSettings) {
         val clampedRisk = newSettings.defaultRiskPercent.coerceIn(0.25, 5.0)
         val clampedMax = newSettings.maxLeverage.coerceIn(MIN_LEVERAGE, MAX_LEVERAGE)
@@ -103,6 +110,7 @@ class RiskSettingsStore(context: Context) {
             .putBoolean(KEY_AUTO_MULTI_TP, newSettings.autoMultiTpEnabled)
             .putBoolean(KEY_AUTO_BE_AFTER_TP1, newSettings.autoBreakevenAfterTp1Enabled)
             .putBoolean(KEY_BTC_TREND_ALIGNMENT, newSettings.btcTrendAlignmentEnabled)
+            .putString(KEY_ENTRY_ORDER_TYPE, newSettings.entryOrderType.name)
             .apply()
         _settings.value = RiskSettings(
             defaultRiskPercent = clampedRisk,
@@ -113,7 +121,8 @@ class RiskSettingsStore(context: Context) {
             strategyMode = newSettings.strategyMode,
             autoMultiTpEnabled = newSettings.autoMultiTpEnabled,
             autoBreakevenAfterTp1Enabled = newSettings.autoBreakevenAfterTp1Enabled,
-            btcTrendAlignmentEnabled = newSettings.btcTrendAlignmentEnabled
+            btcTrendAlignmentEnabled = newSettings.btcTrendAlignmentEnabled,
+            entryOrderType = newSettings.entryOrderType
         )
     }
 
@@ -121,6 +130,7 @@ class RiskSettingsStore(context: Context) {
         val maxLev = prefs.getInt(KEY_MAX_LEVERAGE, 20).coerceIn(MIN_LEVERAGE, MAX_LEVERAGE)
         val defaultLev = prefs.getInt(KEY_DEFAULT_LEVERAGE, 10).coerceIn(MIN_LEVERAGE, maxLev)
         val mode = StrategyFilterMode.fromStored(prefs.getString(KEY_STRATEGY_MODE, null))
+        val entryType = EntryOrderType.fromStored(prefs.getString(KEY_ENTRY_ORDER_TYPE, null))
         return RiskSettings(
             defaultRiskPercent = prefs.getFloat(KEY_DEFAULT_RISK_PCT, 1.0f).toDouble(),
             defaultLeverage = defaultLev,
@@ -130,7 +140,8 @@ class RiskSettingsStore(context: Context) {
             strategyMode = mode,
             autoMultiTpEnabled = prefs.getBoolean(KEY_AUTO_MULTI_TP, true),
             autoBreakevenAfterTp1Enabled = prefs.getBoolean(KEY_AUTO_BE_AFTER_TP1, true),
-            btcTrendAlignmentEnabled = prefs.getBoolean(KEY_BTC_TREND_ALIGNMENT, true)
+            btcTrendAlignmentEnabled = prefs.getBoolean(KEY_BTC_TREND_ALIGNMENT, true),
+            entryOrderType = entryType
         )
     }
 
@@ -146,5 +157,6 @@ class RiskSettingsStore(context: Context) {
         private const val KEY_AUTO_MULTI_TP = "auto_multi_tp_enabled"
         private const val KEY_AUTO_BE_AFTER_TP1 = "auto_be_after_tp1_enabled"
         private const val KEY_BTC_TREND_ALIGNMENT = "btc_trend_alignment_enabled"
+        private const val KEY_ENTRY_ORDER_TYPE = "entry_order_type"
     }
 }

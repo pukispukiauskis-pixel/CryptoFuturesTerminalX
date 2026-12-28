@@ -11,6 +11,7 @@ import com.cftx.terminal.data.api.BybitPublicWebSocket
 import com.cftx.terminal.data.api.MarketStreamState
 import com.cftx.terminal.data.api.PositionSyncEngine
 import com.cftx.terminal.data.api.RoomLocalPositionStore
+import com.cftx.terminal.data.local.PendingLimitOrderStore
 import com.cftx.terminal.data.local.RiskSettingsStore
 import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.local.SignalAlertStore
@@ -58,6 +59,7 @@ class MainTerminalViewModel(
     val watchlistStore: WatchlistStore,
     val signalAlertStore: SignalAlertStore,
     val signalInboxStore: SignalInboxStore,
+    val pendingLimitOrderStore: PendingLimitOrderStore,
     val signalNotificationManager: SignalNotificationManager,
     val bybitApiClient: BybitApiClient,
     val bybitPrivateApiClient: BybitPrivateApiClient,
@@ -96,7 +98,8 @@ class MainTerminalViewModel(
 
     private val startupPositionSyncEngine = PositionSyncEngine(
         remoteSource = BybitApiPositionRemoteSource(bybitPrivateApiClient),
-        localStore = RoomLocalPositionStore(tradeJournalDao)
+        localStore = RoomLocalPositionStore(tradeJournalDao),
+        pendingPlanStore = pendingLimitOrderStore
     )
 
     init {
@@ -292,6 +295,7 @@ class MainTerminalViewModel(
         private val watchlistStore: WatchlistStore,
         private val signalAlertStore: SignalAlertStore,
         private val signalInboxStore: SignalInboxStore,
+        private val pendingLimitOrderStore: PendingLimitOrderStore,
         private val signalNotificationManager: SignalNotificationManager,
         private val bybitApiClient: BybitApiClient,
         private val bybitPrivateApiClient: BybitPrivateApiClient,
@@ -311,6 +315,7 @@ class MainTerminalViewModel(
                 watchlistStore = watchlistStore,
                 signalAlertStore = signalAlertStore,
                 signalInboxStore = signalInboxStore,
+                pendingLimitOrderStore = pendingLimitOrderStore,
                 signalNotificationManager = signalNotificationManager,
                 bybitApiClient = bybitApiClient,
                 bybitPrivateApiClient = bybitPrivateApiClient,

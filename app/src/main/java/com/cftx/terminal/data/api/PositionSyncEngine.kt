@@ -1,9 +1,12 @@
 package com.cftx.terminal.data.api
 
+import com.cftx.terminal.data.local.PendingLimitOrderPlan
+import com.cftx.terminal.data.local.PendingLimitPlanStore
 import com.cftx.terminal.data.local.PositionEntity
 import com.cftx.terminal.data.local.TradeJournalDao
 import com.cftx.terminal.data.local.TradeJournalEntity
 import com.cftx.terminal.data.local.TradingMode
+import com.cftx.terminal.domain.engine.TradeDirection
 import java.math.RoundingMode
 import java.util.Locale
 import kotlin.math.abs
@@ -15,6 +18,16 @@ interface BybitPositionRemoteSource {
     fun hasCredentials(): Boolean
     suspend fun getOpenPositions(): BybitApiResult<List<BybitOpenPosition>>
     suspend fun getClosedPnl(symbol: String, limit: Int = 5): BybitApiResult<List<BybitClosedPnlRecord>>
+    suspend fun getOpenOrders(symbol: String? = null): BybitApiResult<List<BybitOpenOrder>> =
+        BybitApiResult.Success(emptyList())
+    suspend fun placeDeferredMultiTp(
+        symbol: String,
+        direction: String,
+        totalQtyBase: Double,
+        tp1Price: Double,
+        tp2Price: Double,
+        tp3Price: Double
+    ): MultiTpPlacementResult = MultiTpPlacementResult(0, 0, null)
     suspend fun cancelAllOrders(symbol: String): BybitApiResult<Unit> = BybitApiResult.Success(Unit)
     suspend fun setTradingStop(
         symbol: String,
@@ -30,6 +43,26 @@ class BybitApiPositionRemoteSource(
     override suspend fun getOpenPositions(): BybitApiResult<List<BybitOpenPosition>> = client.getOpenPositions()
     override suspend fun getClosedPnl(symbol: String, limit: Int): BybitApiResult<List<BybitClosedPnlRecord>> =
         client.getClosedPnl(symbol = symbol, limit = limit)
+    override suspend fun getOpenOrders(symbol: String?): BybitApiResult<List<BybitOpenOrder>> =
+        client.getOpenOrders(symbol = symbol)
+    override suspend fun placeDeferredMultiTp(
+        symbol: String,
+        direction: String,
+        totalQtyBase: Double,
+        tp1Price: Double,
+        tp2Price: Double,
+        tp3Price: Double
+    ): MultiTpPlacementResult {
+        val dir = if (direction.equals("SHORT", ignoreCase = true)) TradeDirection.SHORT else TradeDirection.LONG
+        return client.placeMultiTpOrders(
+            symbol = symbol,
+            direction = dir,
+            totalQtyBase = totalQtyBase,
+            tp1Price = tp1Price,
+            tp2Price = tp2Price,
+            tp3Price = tp3Price
+        )
+    }
     override suspend fun cancelAllOrders(symbol: String): BybitApiResult<Unit> =
         client.cancelAllOrders(symbol = symbol)
     override suspend fun setTradingStop(
@@ -92,10 +125,28 @@ data class AutoBreakevenNotice(
     }
 }
 
+data class DeferredTpPlacedNotice(
+    val symbol: String,
+    val direction: String,
+    val placedCount: Int,
+    val plannedCount: Int,
+    val warning: String? = null
+) {
+    fun formatBanner(): String {
+        return if (!warning.isNullOrBlank()) {
+            "$symbol Limit užsipildė → Auto TP ($placedCount/$plannedCount): $warning"
+        } else {
+            "$symbol Limit užsipildė → Auto Multi-TP ($placedCount/$plannedCount Limit) išstatyti biržoje"
+        }
+    }
+}
+
 data class PositionSyncReport(
     val syncedOpenCount: Int,
     val closedOnExchange: List<ExchangeClosedNotice> = emptyList(),
     val breakevenMoved: List<AutoBreakevenNotice> = emptyList(),
+    val deferredTpPlaced: List<DeferredTpPlacedNotice> = emptyList(),
+    val pendingLimitOrders: List<BybitOpenOrder> = emptyList(),
     val errorMessage: String? = null,
     val missingCredentials: Boolean = false
 )
@@ -103,13 +154,16 @@ data class PositionSyncReport(
 /**
  * Single Source of Truth reconciler:
  * - Fetches live open positions (`size > 0`) from Bybit `/v5/position/list`.
+ * - Fetches live open Limit orders from `/v5/order/realtime` for Pending Limit management and deferred Multi-TP.
  * - Immediately removes any locally tracked open position missing from Bybit (or with `size == 0`).
  * - Pulls exact realized exit price & net PnL from Bybit `/v5/position/closed-pnl` and records it in History.
+ * - Places deferred 3-part Auto Multi-TP orders once a Pending Limit (Maker) entry fills on Bybit.
  * - Upserts all live Bybit open positions into local Room storage.
  */
 class PositionSyncEngine(
     private val remoteSource: BybitPositionRemoteSource,
-    private val localStore: LocalPositionStore
+    private val localStore: LocalPositionStore,
+    private val pendingPlanStore: PendingLimitPlanStore? = null
 ) {
 
     suspend fun syncWithExchange(
@@ -145,8 +199,23 @@ class PositionSyncEngine(
         val remoteByKey = liveRemotePositions.associateBy { positionKey(it.symbol, it.direction) }
         val localByKey = localOpenPositions.associateBy { positionKey(it.symbol, it.direction) }
 
+        val openOrdersResult = runCatching { remoteSource.getOpenOrders() }.getOrNull()
+        val allOpenOrders = (openOrdersResult as? BybitApiResult.Success)?.data.orEmpty()
+        val openOrdersFetchedCleanly = openOrdersResult is BybitApiResult.Success
+        val pendingEntryOrders = allOpenOrders.filter {
+            !it.reduceOnly && it.orderType.equals("Limit", ignoreCase = true)
+        }
+        val activeTpOrderSymbols = allOpenOrders
+            .filter { it.reduceOnly && it.orderType.equals("Limit", ignoreCase = true) }
+            .map { it.symbol.trim().uppercase(Locale.US) }
+            .toSet()
+
+        val savedPendingPlans = pendingPlanStore?.getPlansForMode(tradingMode).orEmpty()
+        val pendingPlansByKey = savedPendingPlans.associateBy { positionKey(it.symbol, it.direction) }
+
         val closedNotices = mutableListOf<ExchangeClosedNotice>()
         val breakevenNotices = mutableListOf<AutoBreakevenNotice>()
+        val deferredTpNotices = mutableListOf<DeferredTpPlacedNotice>()
 
         // 1. Any local open position absent from live Bybit open list (or size == 0) is already closed on exchange
         for (localPos in localOpenPositions) {
@@ -157,12 +226,52 @@ class PositionSyncEngine(
             }
         }
 
-        // 2. Upsert all live Bybit open positions + detect TP1 ~45-55% size drop for Auto SL -> Breakeven
+        // 2. Upsert all live Bybit open positions, place deferred Multi-TP for newly filled Maker entries,
+        //    and detect TP1 ~45-55% size drop for Auto SL -> Breakeven.
         for (remote in liveRemotePositions) {
             val key = positionKey(remote.symbol, remote.direction)
             val existing = localByKey[key]
+            val pendingPlan = pendingPlansByKey[key]
             var effectiveRemote = remote
             var markTp1Hit = existing?.tp1Hit ?: false
+            var autoMultiTpActiveOverride: Boolean? = null
+
+            // Deferred Auto Multi-TP: only runs when a Limit (Maker) entry just filled into an open position
+            // and no reduceOnly TP Limit orders exist on Bybit yet.
+            if (pendingPlan != null) {
+                val symUpper = remote.symbol.trim().uppercase(Locale.US)
+                val alreadyHasExchangeTps = symUpper in activeTpOrderSymbols
+                val alreadyMarkedActive = existing?.autoMultiTpActive == true
+                if (pendingPlan.autoMultiTpEnabled &&
+                    !alreadyHasExchangeTps &&
+                    !alreadyMarkedActive &&
+                    pendingPlan.tp1Price > 0.0 &&
+                    pendingPlan.tp2Price > 0.0 &&
+                    pendingPlan.tp3Price > 0.0
+                ) {
+                    val tpOutcome = remoteSource.placeDeferredMultiTp(
+                        symbol = remote.symbol,
+                        direction = remote.direction,
+                        totalQtyBase = remote.sizeBase,
+                        tp1Price = pendingPlan.tp1Price,
+                        tp2Price = pendingPlan.tp2Price,
+                        tp3Price = pendingPlan.tp3Price
+                    )
+                    autoMultiTpActiveOverride = tpOutcome.placedCount > 0
+                    deferredTpNotices.add(
+                        DeferredTpPlacedNotice(
+                            symbol = remote.symbol,
+                            direction = remote.direction,
+                            placedCount = tpOutcome.placedCount,
+                            plannedCount = tpOutcome.plannedCount,
+                            warning = tpOutcome.warning
+                        )
+                    )
+                } else if (alreadyHasExchangeTps) {
+                    autoMultiTpActiveOverride = true
+                }
+                pendingPlanStore?.removePlan(remote.symbol, remote.direction, tradingMode)
+            }
 
             if (autoBreakevenAfterTp1Enabled && existing != null && !existing.tp1Hit) {
                 val referenceInitial = existing.initialSizeBase.takeIf { it > 0.0 } ?: existing.sizeBase
@@ -226,18 +335,36 @@ class PositionSyncEngine(
             val merged = mapRemoteToEntity(
                 remote = effectiveRemote,
                 existing = existing,
+                pendingPlan = pendingPlan,
                 equityUsdtHint = equityUsdtHint,
                 nowMs = nowMs,
                 tradingMode = tradingMode,
-                tp1HitOverride = markTp1Hit
+                tp1HitOverride = markTp1Hit,
+                autoMultiTpActiveOverride = autoMultiTpActiveOverride
             )
             localStore.upsertPosition(merged)
+        }
+
+        // 3. Prune stale local pending Limit plans that are neither open orders nor open positions on Bybit
+        if (openOrdersFetchedCleanly && pendingPlanStore != null) {
+            val livePendingIds = pendingEntryOrders.map { it.orderId }.toSet()
+            for (plan in savedPendingPlans) {
+                val key = positionKey(plan.symbol, plan.direction)
+                val stillOpenOrder = plan.orderId in livePendingIds
+                val alreadyOpenedPosition = remoteByKey.containsKey(key)
+                val pastGraceWindow = nowMs - plan.createdAtMs > PENDING_PLAN_PRUNE_GRACE_MS
+                if (!stillOpenOrder && !alreadyOpenedPosition && pastGraceWindow) {
+                    pendingPlanStore.removePlanByOrderId(plan.orderId)
+                }
+            }
         }
 
         return PositionSyncReport(
             syncedOpenCount = liveRemotePositions.size,
             closedOnExchange = closedNotices,
-            breakevenMoved = breakevenNotices
+            breakevenMoved = breakevenNotices,
+            deferredTpPlaced = deferredTpNotices,
+            pendingLimitOrders = pendingEntryOrders
         )
     }
 
@@ -390,20 +517,38 @@ class PositionSyncEngine(
     private fun mapRemoteToEntity(
         remote: BybitOpenPosition,
         existing: PositionEntity?,
+        pendingPlan: PendingLimitOrderPlan?,
         equityUsdtHint: Double,
         nowMs: Long,
         tradingMode: TradingMode,
-        tp1HitOverride: Boolean = existing?.tp1Hit ?: false
+        tp1HitOverride: Boolean = existing?.tp1Hit ?: false,
+        autoMultiTpActiveOverride: Boolean? = null
     ): PositionEntity {
         val isLong = remote.direction.equals("LONG", ignoreCase = true)
-        val sl = if (remote.stopLossPrice > 0.0) remote.stopLossPrice else existing?.stopLossPrice ?: 0.0
-        val tp2 = if (remote.takeProfitPrice > 0.0) remote.takeProfitPrice else existing?.tp2Price ?: 0.0
+        val sl = when {
+            remote.stopLossPrice > 0.0 -> remote.stopLossPrice
+            existing?.stopLossPrice?.let { it > 0.0 } == true -> existing.stopLossPrice
+            pendingPlan?.stopLossPrice?.let { it > 0.0 } == true -> pendingPlan.stopLossPrice
+            else -> 0.0
+        }
+        val tp2 = when {
+            remote.takeProfitPrice > 0.0 -> remote.takeProfitPrice
+            existing?.tp2Price?.let { it > 0.0 } == true -> existing.tp2Price
+            pendingPlan?.tp2Price?.let { it > 0.0 } == true -> pendingPlan.tp2Price
+            else -> 0.0
+        }
         val riskDist = if (sl > 0.0) abs(remote.entryPrice - sl) else remote.entryPrice * 0.02
         val tp1 = existing?.tp1Price?.takeIf { it > 0.0 }
+            ?: pendingPlan?.tp1Price?.takeIf { it > 0.0 }
             ?: if (isLong) remote.entryPrice + riskDist * 1.5 else (remote.entryPrice - riskDist * 1.5).coerceAtLeast(0.0)
         val tp3 = existing?.tp3Price?.takeIf { it > 0.0 }
+            ?: pendingPlan?.tp3Price?.takeIf { it > 0.0 }
             ?: if (isLong) remote.entryPrice + riskDist * 4.0 else (remote.entryPrice - riskDist * 4.0).coerceAtLeast(0.0)
-        val rr = if (riskDist > 0.0 && tp2 > 0.0) abs(tp2 - remote.entryPrice) / riskDist else (existing?.riskRewardRatio ?: 2.5)
+        val rr = if (riskDist > 0.0 && tp2 > 0.0) {
+            abs(tp2 - remote.entryPrice) / riskDist
+        } else {
+            existing?.riskRewardRatio ?: pendingPlan?.riskRewardRatio ?: 2.5
+        }
         val riskUsdt = riskDist * remote.sizeBase
         val equity = equityUsdtHint.takeIf { it > 0.0 } ?: 10_000.0
         val riskPct = (riskUsdt / equity) * 100.0
@@ -440,7 +585,7 @@ class PositionSyncEngine(
             journalTagsCsv = existing?.journalTagsCsv ?: "",
             journalNote = existing?.journalNote ?: "",
             tradingMode = tradingMode.storageValue,
-            autoMultiTpActive = existing?.autoMultiTpActive ?: false,
+            autoMultiTpActive = autoMultiTpActiveOverride ?: existing?.autoMultiTpActive ?: false,
             initialSizeBase = preservedInitialSize
         )
     }
@@ -453,6 +598,7 @@ class PositionSyncEngine(
         const val BREAKEVEN_FEE_BUFFER_RATIO = 0.001 // ±0.1% fee buffer
         const val TP1_REDUCTION_MIN_RATIO = 0.42
         const val TP1_REDUCTION_MAX_RATIO = 0.58
+        private const val PENDING_PLAN_PRUNE_GRACE_MS = 15_000L
 
         fun isTp1ReductionDetected(initialSizeBase: Double, currentSizeBase: Double): Boolean {
             if (initialSizeBase <= 0.0 || currentSizeBase <= 0.0 || currentSizeBase >= initialSizeBase) return false

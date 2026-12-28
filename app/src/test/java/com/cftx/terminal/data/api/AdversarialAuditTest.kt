@@ -2,6 +2,7 @@ package com.cftx.terminal.data.api
 
 import com.cftx.terminal.data.local.RiskSettings
 import com.cftx.terminal.data.local.TradingMode
+import com.cftx.terminal.domain.engine.EntryOrderType
 import com.cftx.terminal.domain.engine.IsolatedFuturesInput
 import com.cftx.terminal.domain.engine.RiskCalculations
 import com.cftx.terminal.domain.engine.TradeDirection
@@ -77,6 +78,7 @@ class AdversarialAuditTest {
             tp2Price = 3450.0,
             tp3Price = 3600.0,
             autoMultiTp = true,
+            entryOrderType = EntryOrderType.MARKET,
             equityUsdt = 1000.0,
             availableBalanceUsdt = 1000.0,
             riskPercent = 1.0

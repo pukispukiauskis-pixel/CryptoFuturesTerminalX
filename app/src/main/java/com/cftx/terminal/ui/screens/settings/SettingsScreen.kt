@@ -80,6 +80,7 @@ import com.cftx.terminal.data.local.StrategyFilterMode
 import com.cftx.terminal.data.local.TradingMode
 import com.cftx.terminal.data.update.UpdateState
 import com.cftx.terminal.domain.engine.ApiKeyStatus
+import com.cftx.terminal.domain.engine.EntryOrderType
 import com.cftx.terminal.ui.components.BybitApiKeysDialog
 import com.cftx.terminal.ui.theme.CftxColors
 import kotlinx.coroutines.Dispatchers
@@ -768,6 +769,69 @@ fun SettingsScreen(
                 }
             }
 
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // ENTRY ORDER TYPE: Limit (Maker) vs Market
+            Text(
+                text = "ENTRY ORDER TYPE",
+                color = CftxColors.TextSecondary,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.7.sp
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                EntryOrderType.entries.forEach { orderType ->
+                    val selected = risk.entryOrderType == orderType
+                    val accent = if (orderType == EntryOrderType.LIMIT_MAKER) {
+                        CftxColors.LongGreen
+                    } else {
+                        CftxColors.AccentPurple
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                if (selected) accent.copy(alpha = 0.20f)
+                                else CftxColors.InputSurface
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) accent else CftxColors.Border,
+                                shape = RoundedCornerShape(8.dp)
+                            )
+                            .clickable { viewModel.setEntryOrderType(orderType) }
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = orderType.displayName,
+                            color = if (selected) CftxColors.TextPrimary else CftxColors.TextSecondary,
+                            fontSize = 11.5.sp,
+                            fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(5.dp))
+            Text(
+                text = if (risk.entryOrderType == EntryOrderType.LIMIT_MAKER) {
+                    "PostOnly Limit (0.02% Maker fee). Auto Multi-TP išstatomas tik užsipildžius pozicijai."
+                } else {
+                    "Momentinis Market įėjimas (0.055% Taker fee, IOC)."
+                },
+                color = CftxColors.TextSecondary,
+                fontSize = 11.sp
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
             Spacer(modifier = Modifier.height(10.dp))
 
             Row(

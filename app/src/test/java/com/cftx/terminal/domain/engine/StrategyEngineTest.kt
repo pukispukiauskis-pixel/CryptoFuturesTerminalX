@@ -97,8 +97,8 @@ class StrategyEngineTest {
         assertEquals(TradeDirection.LONG, signal.direction)
 
         val actualSlDist = signal.entryPrice - signal.stopLossPrice
-        assertTrue("SL distance should be >= 1.5*ATR", actualSlDist >= 1.5 * signal.atr14 - 0.01)
-        assertTrue("SL distance should be <= 2.2*ATR", actualSlDist <= 2.2 * signal.atr14 + 0.01)
+        val expectedMinSl = maxOf(1.5 * signal.atr14, signal.entryPrice * StrategyEngine.MIN_SL_FLOOR_MAJOR_RATIO)
+        assertTrue("SL distance should be >= max(1.5*ATR, 1.2% floor)", actualSlDist >= expectedMinSl - 0.01)
         assertEquals(signal.entryPrice + actualSlDist * 1.5, signal.tp1Price, 0.01)
         assertEquals(signal.entryPrice + actualSlDist * 2.5, signal.tp2Price, 0.01)
         assertEquals(signal.entryPrice + actualSlDist * 4.0, signal.tp3Price, 0.01)
@@ -127,8 +127,8 @@ class StrategyEngineTest {
         assertEquals(TradeDirection.SHORT, signal.direction)
 
         val actualSlDist = signal.stopLossPrice - signal.entryPrice
-        assertTrue("SL distance should be >= 1.5*ATR", actualSlDist >= 1.5 * signal.atr14 - 0.01)
-        assertTrue("SL distance should be <= 2.2*ATR", actualSlDist <= 2.2 * signal.atr14 + 0.01)
+        val expectedMinSl = maxOf(1.5 * signal.atr14, signal.entryPrice * StrategyEngine.MIN_SL_FLOOR_MAJOR_RATIO)
+        assertTrue("SL distance should be >= max(1.5*ATR, 1.2% floor)", actualSlDist >= expectedMinSl - 0.01)
         assertEquals(signal.entryPrice - actualSlDist * 1.5, signal.tp1Price, 0.01)
         assertEquals(signal.entryPrice - actualSlDist * 2.5, signal.tp2Price, 0.01)
         assertEquals(signal.entryPrice - actualSlDist * 4.0, signal.tp3Price, 0.01)
@@ -286,6 +286,83 @@ class StrategyEngineTest {
         // Flash wick (low = 70): structural dist = 32.5 > 2.2*ATR (22) -> capped at 22.0
         val extremeCandles = listOf(Candle(0L, 95.0, 101.0, 70.0, 100.0, 100.0))
         assertEquals(22.0, StrategyEngine.calculateStructuralSlDistance(entry, TradeDirection.LONG, atr, extremeCandles), 0.001)
+    }
+
+    @Test
+    fun slFloor_enforces1_2PercentForBtcEthAnd1_5PercentForAltcoinsAndRecomputesTpAndSize() {
+        // Quiet-market BTCUSDT ($100,000, ATR = $250 -> 1.5*ATR = $375 = 0.375%) -> floored to 1.2% ($1,200)
+        val quietBtcCandles = listOf(Candle(0L, 99_950.0, 100_050.0, 99_800.0, 100_000.0, 100.0))
+        val btcSlDist = StrategyEngine.calculateEffectiveSlDistance(
+            symbol = "BTCUSDT",
+            entryPrice = 100_000.0,
+            direction = TradeDirection.LONG,
+            entryAtr = 250.0,
+            pullbackCandles = quietBtcCandles
+        )
+        assertEquals(1_200.0, btcSlDist, 0.01)
+
+        // Quiet-market ETHUSDT ($3,000, ATR = $8 -> 1.5*ATR = $12 = 0.4%) -> floored to 1.2% ($36)
+        val quietEthCandles = listOf(Candle(0L, 3_002.0, 3_008.0, 2_996.0, 3_000.0, 100.0))
+        val ethSlDist = StrategyEngine.calculateEffectiveSlDistance(
+            symbol = "ETHUSDT",
+            entryPrice = 3_000.0,
+            direction = TradeDirection.SHORT,
+            entryAtr = 8.0,
+            pullbackCandles = quietEthCandles
+        )
+        assertEquals(36.0, ethSlDist, 0.01)
+
+        // Quiet-market Altcoin SOLUSDT ($200, ATR = $0.50 -> 1.5*ATR = $0.75 = 0.375%) -> floored to 1.5% ($3.00)
+        val quietSolCandles = listOf(Candle(0L, 199.8, 200.2, 199.5, 200.0, 100.0))
+        val solSlDist = StrategyEngine.calculateEffectiveSlDistance(
+            symbol = "SOLUSDT",
+            entryPrice = 200.0,
+            direction = TradeDirection.LONG,
+            entryAtr = 0.50,
+            pullbackCandles = quietSolCandles
+        )
+        assertEquals(3.0, solSlDist, 0.001)
+
+        // Verify position sizing & TP recomputation with 1.5% floored SL vs narrow 0.375% SL:
+        // $1,000 equity, 1% risk ($10): floored SL ($3.00) -> qty = 3.333 SOL (not 13.333 SOL!)
+        val flooredSlPrice = 200.0 - solSlDist
+        val flooredTp2 = 200.0 + solSlDist * 2.5
+        val riskEval = RiskCalculations.evaluateIsolatedTrade(
+            IsolatedFuturesInput(
+                equityUsdt = 1_000.0,
+                availableBalanceUsdt = 1_000.0,
+                riskPercent = 1.0,
+                entryPrice = 200.0,
+                stopLossPrice = flooredSlPrice,
+                takeProfitPrice = flooredTp2,
+                leverage = 5,
+                direction = TradeDirection.LONG,
+                symbol = "SOLUSDT",
+                entryOrderType = EntryOrderType.LIMIT_MAKER
+            )
+        )
+        assertEquals(10.0 / 3.0, riskEval.positionSizeBase, 0.001)
+        assertEquals(2.5, riskEval.riskRewardRatio, 0.001)
+        assertTrue(riskEval.isFeeAcceptable)
+        assertTrue(riskEval.canConfirm)
+
+        // Full engine run on altcoin (SOLUSDT) confirms signal SL >= 1.5% and TP1/TP2/TP3 scale off floored SL
+        val candles1hTrend = buildTrendingCandles(count = 130, startPrice = 150.0, step = 0.6)
+        val candles15mEntry = buildBalancedLongPullback15mSeries()
+        val scan = engine.evaluatePairWithMode(
+            symbol = "SOLUSDT",
+            entryCandles = candles15mEntry,
+            trendCandles = candles1hTrend,
+            mode = StrategyFilterMode.BALANCED,
+            leverage = 5
+        )
+        assertNotNull(scan.signal)
+        val sig = scan.signal!!
+        val actualAltSl = sig.entryPrice - sig.stopLossPrice
+        assertTrue("Altcoin SL must be >= 1.5% of entry", actualAltSl >= sig.entryPrice * 0.015 - 0.0001)
+        assertEquals(sig.entryPrice + actualAltSl * 1.5, sig.tp1Price, 0.001)
+        assertEquals(sig.entryPrice + actualAltSl * 2.0, sig.tp2Price, 0.001)
+        assertEquals(sig.entryPrice + actualAltSl * 3.0, sig.tp3Price, 0.001)
     }
 
     @Test

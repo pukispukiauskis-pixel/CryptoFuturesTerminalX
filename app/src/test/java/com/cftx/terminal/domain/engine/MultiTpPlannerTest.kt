@@ -156,6 +156,7 @@ class MultiTpPlannerTest {
             tp2Price = 3450.0,
             tp3Price = 3600.0,
             autoMultiTp = true,
+            entryOrderType = EntryOrderType.MARKET,
             equityUsdt = 1000.0,
             availableBalanceUsdt = 1000.0,
             riskPercent = 1.0

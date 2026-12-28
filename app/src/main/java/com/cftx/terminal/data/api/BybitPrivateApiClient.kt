@@ -4,6 +4,7 @@ import com.cftx.terminal.BuildConfig
 import com.cftx.terminal.data.local.RiskSettings
 import com.cftx.terminal.data.local.SecureVault
 import com.cftx.terminal.data.local.TradingMode
+import com.cftx.terminal.domain.engine.EntryOrderType
 import com.cftx.terminal.domain.engine.IsolatedFuturesInput
 import com.cftx.terminal.domain.engine.MultiTpPlanner
 import com.cftx.terminal.domain.engine.RiskCalculations
@@ -103,13 +104,41 @@ data class BybitClosedPnlRecord(
     val createdTimeMs: Long
 )
 
+data class BybitOpenOrder(
+    val orderId: String,
+    val orderLinkId: String,
+    val symbol: String,
+    val side: String,
+    val direction: String,
+    val orderType: String,
+    val price: Double,
+    val qty: Double,
+    val leavesQty: Double,
+    val timeInForce: String,
+    val reduceOnly: Boolean,
+    val orderStatus: String,
+    val positionIdx: Int,
+    val stopLoss: Double,
+    val takeProfit: Double,
+    val createdTimeMs: Long
+)
+
+data class MultiTpPlacementResult(
+    val placedCount: Int,
+    val plannedCount: Int,
+    val warning: String? = null
+)
+
 data class OpenPositionExecutionResult(
     val orderId: String,
     val placedTpOrderCount: Int = 0,
     val plannedTpOrderCount: Int = 0,
     val autoMultiTpActive: Boolean = false,
     val executedQtyBase: Double = 0.0,
-    val tpWarning: String? = null
+    val tpWarning: String? = null,
+    val isPendingLimitEntry: Boolean = false,
+    val limitEntryPrice: Double = 0.0,
+    val resolvedPositionIdx: Int = 0
 )
 
 sealed interface BybitApiResult<out T> {
@@ -272,6 +301,107 @@ class BybitPrivateApiClient(
     }
 
     /**
+     * GET /v5/order/realtime?category=linear&settleCoin=USDT (or symbol=<SYMBOL>)
+     * Fetches active Limit/Conditional orders on Bybit (both Pending Limit entries and reduceOnly TP orders).
+     */
+    suspend fun getOpenOrders(
+        symbol: String? = null
+    ): BybitApiResult<List<BybitOpenOrder>> = withContext(Dispatchers.IO) {
+        val ctx = captureRequestContext()
+            ?: return@withContext missingKeysResult()
+
+        val query = if (!symbol.isNullOrBlank()) {
+            val cleanSymbol = symbol.trim().uppercase(Locale.US)
+            "category=linear&symbol=$cleanSymbol&openOnly=0&limit=50"
+        } else {
+            "category=linear&settleCoin=USDT&openOnly=0&limit=50"
+        }
+        val response = executeSignedGet("/v5/order/realtime", query, ctx)
+        when (response) {
+            is BybitApiResult.Success -> parseOpenOrders(response.data)
+            is BybitApiResult.ApiError -> response
+            is BybitApiResult.MissingApiKeys -> response
+            is BybitApiResult.SafetyBlocked -> response
+        }
+    }
+
+    /**
+     * POST /v5/order/cancel
+     * Cancels a specific active order (e.g. an unfilled Pending Limit Maker entry order).
+     */
+    suspend fun cancelOrder(
+        symbol: String,
+        orderId: String
+    ): BybitApiResult<Unit> = withContext(Dispatchers.IO) {
+        val ctx = captureRequestContext()
+            ?: return@withContext missingKeysResult()
+
+        val cleanSymbol = symbol.trim().uppercase(Locale.US)
+        val cleanOrderId = orderId.trim()
+        if (cleanSymbol.isEmpty() || cleanOrderId.isEmpty()) {
+            return@withContext BybitApiResult.ApiError(message = "Invalid symbol or orderId for cancellation.")
+        }
+
+        val body = JSONObject().apply {
+            put("category", "linear")
+            put("symbol", cleanSymbol)
+            put("orderId", cleanOrderId)
+        }.toString()
+
+        when (
+            val res = executeSignedPost(
+                path = "/v5/order/cancel",
+                jsonBody = body,
+                ctx = ctx,
+                acceptedRetCodes = setOf(0, RET_CODE_ORDER_NOT_EXISTS)
+            )
+        ) {
+            is BybitApiResult.Success -> BybitApiResult.Success(Unit)
+            is BybitApiResult.ApiError -> res
+            is BybitApiResult.MissingApiKeys -> res
+            is BybitApiResult.SafetyBlocked -> res
+        }
+    }
+
+    /**
+     * Places deferred 3-part reduceOnly Limit TP orders (50% / 30% / 20% or automatic fallback)
+     * for an already-open position (e.g. after a Limit Maker entry fills on Bybit).
+     */
+    suspend fun placeMultiTpOrders(
+        symbol: String,
+        direction: TradeDirection,
+        totalQtyBase: Double,
+        tp1Price: Double,
+        tp2Price: Double,
+        tp3Price: Double,
+        qtyStepOverride: Double? = null,
+        minOrderQtyOverride: Double? = null
+    ): MultiTpPlacementResult = withContext(Dispatchers.IO) {
+        val ctx = captureRequestContext()
+            ?: return@withContext MultiTpPlacementResult(0, 0, missingKeysResult().message)
+
+        val plan = MultiTpPlanner.buildPlan(
+            symbol = symbol,
+            totalQtyBase = totalQtyBase,
+            tp1Price = tp1Price,
+            tp2Price = tp2Price,
+            tp3Price = tp3Price,
+            qtyStep = qtyStepOverride ?: MultiTpPlanner.qtyStepForSymbol(symbol),
+            minOrderQty = minOrderQtyOverride ?: RiskCalculations.minOrderQtyForSymbol(symbol)
+        )
+        if (plan.legs.isEmpty()) {
+            return@withContext MultiTpPlacementResult(0, 0, null)
+        }
+        placeMultiTpLegsWithContext(
+            symbol = symbol,
+            direction = direction,
+            plan = plan,
+            ctx = ctx,
+            preferredPositionIdx = null
+        )
+    }
+
+    /**
      * Prepares Isolated margin mode and selected leverage prior to opening an order.
      */
     suspend fun enforceIsolatedAndLeverage(
@@ -371,6 +501,7 @@ class BybitPrivateApiClient(
                 tp2Price = takeProfitPrice,
                 tp3Price = 0.0,
                 autoMultiTp = false,
+                entryOrderType = EntryOrderType.MARKET,
                 equityUsdt = equityUsdt,
                 availableBalanceUsdt = availableBalanceUsdt,
                 riskPercent = riskPercent
@@ -385,12 +516,14 @@ class BybitPrivateApiClient(
 
     /**
      * Opens an Isolated linear perpetual position with optional Automatic 3-Part Take-Profit:
-     * - When [autoMultiTp] is true and TP1/TP2/TP3 prices are valid:
-     *   1) Sends Market entry with mandatory `stopLoss` ONLY (omits full `takeProfit`).
-     *   2) Immediately places up to 3 `reduceOnly = true` Limit TP orders (50% / 30% / 20%
-     *      or automatic 2-part / 1-part fallback when below `minOrderQty`).
-     * - When [autoMultiTp] is false:
-     *   Sends single Market entry with both `stopLoss` and full `takeProfit` (legacy mode).
+     * - When [entryOrderType] is [EntryOrderType.LIMIT_MAKER]:
+     *   1) Sends `orderType = "Limit"`, `timeInForce = "PostOnly"` quantized safely by tickSize
+     *      (FLOOR for LONG, CEILING for SHORT), with mandatory `stopLoss` and unique `orderLinkId`.
+     *   2) Does NOT immediately place the 3 `reduceOnly` TP orders (deferred until position fills
+     *      and is detected by `PositionSyncEngine`).
+     * - When [entryOrderType] is [EntryOrderType.MARKET]:
+     *   1) Sends Market `IOC` entry with mandatory `stopLoss` (and omits full `takeProfit` when Multi-TP is enabled).
+     *   2) Immediately places up to 3 `reduceOnly = true` Limit TP orders (50% / 30% / 20%).
      */
     suspend fun openIsolatedPositionWithMultiTp(
         symbol: String,
@@ -404,6 +537,7 @@ class BybitPrivateApiClient(
         tp2Price: Double,
         tp3Price: Double,
         autoMultiTp: Boolean = riskSettingsProvider().autoMultiTpEnabled,
+        entryOrderType: EntryOrderType = riskSettingsProvider().entryOrderType,
         equityUsdt: Double,
         availableBalanceUsdt: Double,
         riskPercent: Double,
@@ -425,7 +559,8 @@ class BybitPrivateApiClient(
             availableBalanceUsdt = availableBalanceUsdt,
             riskPercent = riskPercent,
             riskSettings = riskSettings,
-            symbol = symbol
+            symbol = symbol,
+            entryOrderType = entryOrderType
         )
         if (safetyError != null) {
             return@withContext BybitApiResult.SafetyBlocked(safetyError)
@@ -461,9 +596,21 @@ class BybitPrivateApiClient(
             ?: formatOrderQty(symbol, qtyBase)
         val executedQtyBase = multiTpPlan?.totalQtyBase?.takeIf { it > 0.0 } ?: qtyBase
 
+        val isMakerLimit = entryOrderType == EntryOrderType.LIMIT_MAKER
+        val makerPrice = if (isMakerLimit) {
+            quantizeMakerEntryPrice(entryPrice, direction, symbol)
+        } else {
+            entryPrice
+        }
+        val makerPriceFormatted = if (isMakerLimit) {
+            formatOrderPrice(makerPrice, symbol, makerRoundingMode(direction))
+        } else {
+            ""
+        }
+
         val side = if (direction == TradeDirection.LONG) "Buy" else "Sell"
         val hedgePositionIdx = hedgePositionIdxFor(direction.name)
-        val entryLinkId = generateOrderLinkId("ent")
+        val entryLinkId = generateOrderLinkId(if (isMakerLimit) "lmk" else "ent")
         val (res, resolvedPositionIdx) = executePostWithPositionIdxTracking(
             path = "/v5/order/create",
             ctx = ctx,
@@ -473,9 +620,15 @@ class BybitPrivateApiClient(
                 put("category", "linear")
                 put("symbol", symbol)
                 put("side", side)
-                put("orderType", "Market")
+                if (isMakerLimit) {
+                    put("orderType", "Limit")
+                    put("price", makerPriceFormatted)
+                    put("timeInForce", "PostOnly")
+                } else {
+                    put("orderType", "Market")
+                    put("timeInForce", "IOC")
+                }
                 put("qty", entryQtyFormatted)
-                put("timeInForce", "IOC")
                 put("stopLoss", formatOrderPrice(slPrice, symbol))
                 if (!useMultiTp) {
                     put("takeProfit", formatOrderPrice(takeProfitPrice, symbol))
@@ -491,6 +644,22 @@ class BybitPrivateApiClient(
                 val orderId = res.data.optJSONObject("result")?.optString("orderId", "").orEmpty()
                     .ifBlank { "SUBMITTED" }
 
+                // For Limit (Maker) entries, NEVER place reduceOnly TP orders until the position fills on Bybit!
+                if (isMakerLimit) {
+                    return@withContext BybitApiResult.Success(
+                        OpenPositionExecutionResult(
+                            orderId = orderId,
+                            placedTpOrderCount = 0,
+                            plannedTpOrderCount = if (useMultiTp) multiTpPlan?.legs?.size ?: 0 else 0,
+                            autoMultiTpActive = false,
+                            executedQtyBase = executedQtyBase,
+                            isPendingLimitEntry = true,
+                            limitEntryPrice = makerPrice,
+                            resolvedPositionIdx = resolvedPositionIdx
+                        )
+                    )
+                }
+
                 if (!useMultiTp || multiTpPlan == null || multiTpPlan.legs.isEmpty()) {
                     return@withContext BybitApiResult.Success(
                         OpenPositionExecutionResult(
@@ -498,18 +667,85 @@ class BybitPrivateApiClient(
                             placedTpOrderCount = 0,
                             plannedTpOrderCount = 0,
                             autoMultiTpActive = false,
-                            executedQtyBase = executedQtyBase
+                            executedQtyBase = executedQtyBase,
+                            resolvedPositionIdx = resolvedPositionIdx
                         )
                     )
                 }
 
-                // Place separate reduceOnly Limit TP orders (opposite side, matching positionIdx, unique orderLinkId)
-                val closeSide = if (direction == TradeDirection.LONG) "Sell" else "Buy"
-                var placedCount = 0
-                val failedLabels = mutableListOf<String>()
+                // Market entry: immediately place separate reduceOnly Limit TP orders
+                val tpOutcome = placeMultiTpLegsWithContext(
+                    symbol = symbol,
+                    direction = direction,
+                    plan = multiTpPlan,
+                    ctx = ctx,
+                    preferredPositionIdx = resolvedPositionIdx
+                )
 
-                for ((index, leg) in multiTpPlan.legs.withIndex()) {
-                    val tpBody = JSONObject().apply {
+                BybitApiResult.Success(
+                    OpenPositionExecutionResult(
+                        orderId = orderId,
+                        placedTpOrderCount = tpOutcome.placedCount,
+                        plannedTpOrderCount = tpOutcome.plannedCount,
+                        autoMultiTpActive = tpOutcome.placedCount > 0,
+                        executedQtyBase = executedQtyBase,
+                        tpWarning = tpOutcome.warning,
+                        resolvedPositionIdx = resolvedPositionIdx
+                    )
+                )
+            }
+            is BybitApiResult.ApiError -> {
+                if (isMakerLimit && isPostOnlyRejectedError(res.retCode, res.message)) {
+                    BybitApiResult.ApiError(
+                        retCode = res.retCode,
+                        endpoint = res.endpoint,
+                        message = "PostOnly Limit atmestas: kaina jau pabėgo nuo įėjimo lygio. Atnaujinkite kainą arba pasirinkite Market."
+                    )
+                } else {
+                    res
+                }
+            }
+            is BybitApiResult.MissingApiKeys -> res
+            is BybitApiResult.SafetyBlocked -> res
+        }
+    }
+
+    private fun placeMultiTpLegsWithContext(
+        symbol: String,
+        direction: TradeDirection,
+        plan: com.cftx.terminal.domain.engine.MultiTpPlan,
+        ctx: RequestContext,
+        preferredPositionIdx: Int?
+    ): MultiTpPlacementResult {
+        val closeSide = if (direction == TradeDirection.LONG) "Sell" else "Buy"
+        val hedgePositionIdx = hedgePositionIdxFor(direction.name)
+        var resolvedIdx = preferredPositionIdx
+        var placedCount = 0
+        val failedLabels = mutableListOf<String>()
+
+        for ((index, leg) in plan.legs.withIndex()) {
+            val legLinkBase = generateOrderLinkId("tp${index + 1}")
+            val tpRes = if (resolvedIdx != null) {
+                val tpBody = JSONObject().apply {
+                    put("category", "linear")
+                    put("symbol", symbol)
+                    put("side", closeSide)
+                    put("orderType", "Limit")
+                    put("qty", leg.qtyFormatted)
+                    put("price", formatOrderPrice(leg.price, symbol))
+                    put("timeInForce", "GTC")
+                    put("reduceOnly", true)
+                    put("positionIdx", resolvedIdx)
+                    put("orderLinkId", legLinkBase)
+                }.toString()
+                executeSignedPost(path = "/v5/order/create", jsonBody = tpBody, ctx = ctx)
+            } else {
+                val (trackedRes, usedIdx) = executePostWithPositionIdxTracking(
+                    path = "/v5/order/create",
+                    ctx = ctx,
+                    hedgePositionIdx = hedgePositionIdx
+                ) { positionIdx ->
+                    JSONObject().apply {
                         put("category", "linear")
                         put("symbol", symbol)
                         put("side", closeSide)
@@ -518,44 +754,34 @@ class BybitPrivateApiClient(
                         put("price", formatOrderPrice(leg.price, symbol))
                         put("timeInForce", "GTC")
                         put("reduceOnly", true)
-                        put("positionIdx", resolvedPositionIdx)
-                        put("orderLinkId", generateOrderLinkId("tp${index + 1}"))
+                        put("positionIdx", positionIdx)
+                        put("orderLinkId", "${legLinkBase}_$positionIdx".take(36))
                     }.toString()
-
-                    val tpRes = executeSignedPost(
-                        path = "/v5/order/create",
-                        jsonBody = tpBody,
-                        ctx = ctx
-                    )
-                    if (tpRes is BybitApiResult.Success) {
-                        placedCount++
-                    } else if (tpRes is BybitApiResult.ApiError) {
-                        logPreOrderWarning("/v5/order/create (${leg.label})", tpRes.retCode, tpRes.message)
-                        failedLabels.add("${leg.label} (${tpRes.retCode ?: "err"})")
-                    }
                 }
-
-                val warningSummary = if (failedLabels.isNotEmpty()) {
-                    "Failed ${failedLabels.joinToString(", ")}"
-                } else {
-                    null
+                if (trackedRes is BybitApiResult.Success) {
+                    resolvedIdx = usedIdx
                 }
-
-                BybitApiResult.Success(
-                    OpenPositionExecutionResult(
-                        orderId = orderId,
-                        placedTpOrderCount = placedCount,
-                        plannedTpOrderCount = multiTpPlan.legs.size,
-                        autoMultiTpActive = placedCount > 0,
-                        executedQtyBase = executedQtyBase,
-                        tpWarning = warningSummary
-                    )
-                )
+                trackedRes
             }
-            is BybitApiResult.ApiError -> res
-            is BybitApiResult.MissingApiKeys -> res
-            is BybitApiResult.SafetyBlocked -> res
+
+            if (tpRes is BybitApiResult.Success) {
+                placedCount++
+            } else if (tpRes is BybitApiResult.ApiError) {
+                logPreOrderWarning("/v5/order/create (${leg.label})", tpRes.retCode, tpRes.message)
+                failedLabels.add("${leg.label} (${tpRes.retCode ?: "err"})")
+            }
         }
+
+        val warningSummary = if (failedLabels.isNotEmpty()) {
+            "Failed ${failedLabels.joinToString(", ")}"
+        } else {
+            null
+        }
+        return MultiTpPlacementResult(
+            placedCount = placedCount,
+            plannedCount = plan.legs.size,
+            warning = warningSummary
+        )
     }
 
     /**
@@ -891,10 +1117,36 @@ class BybitPrivateApiClient(
         const val RET_CODE_PARAM_ERROR = 10001
         const val RET_CODE_INVALID_TIMESTAMP = 10002
         const val RET_CODE_UNIFIED_FORBIDDEN = 100028
+        const val RET_CODE_ORDER_NOT_EXISTS = 110001
         const val RET_CODE_POSITION_ZERO = 110017
         const val RET_CODE_MARGIN_MODE_NOT_MODIFIED = 110026
         const val RET_CODE_LEVERAGE_NOT_MODIFIED = 110043
+        const val RET_CODE_POST_ONLY_REJECTED = 110054
+        const val RET_CODE_POST_ONLY_CROSS = 110073
         private const val RET_CODE_TRADING_STOP_NOT_MODIFIED = 34040
+
+        fun isPostOnlyRejectedError(retCode: Int?, message: String? = null): Boolean {
+            if (retCode == RET_CODE_POST_ONLY_REJECTED || retCode == RET_CODE_POST_ONLY_CROSS) return true
+            val lower = message?.lowercase(Locale.US).orEmpty()
+            return lower.contains("post only") ||
+                lower.contains("postonly") ||
+                lower.contains("ec_postonly") ||
+                lower.contains("take liquidity") ||
+                lower.contains("immediately match") ||
+                lower.contains("would cross")
+        }
+
+        fun makerRoundingMode(direction: TradeDirection): RoundingMode {
+            return if (direction == TradeDirection.LONG) RoundingMode.FLOOR else RoundingMode.CEILING
+        }
+
+        fun quantizeMakerEntryPrice(
+            price: Double,
+            direction: TradeDirection,
+            symbol: String
+        ): Double {
+            return quantizePriceToTick(price, symbol, makerRoundingMode(direction))
+        }
 
         internal fun generateOrderLinkId(prefix: String): String {
             val shortRand = UUID.randomUUID().toString().replace("-", "").take(8)
@@ -969,7 +1221,8 @@ class BybitPrivateApiClient(
             availableBalanceUsdt: Double,
             riskPercent: Double,
             riskSettings: RiskSettings,
-            symbol: String = ""
+            symbol: String = "",
+            entryOrderType: EntryOrderType = riskSettings.entryOrderType
         ): String? {
             if (qtyBase <= 0.0 || entryPrice <= 0.0) {
                 return "Order blocked: invalid position size or entry price."
@@ -994,6 +1247,17 @@ class BybitPrivateApiClient(
                 return "Order blocked: required margin ($${"%.2f".format(Locale.US, requiredMargin)}) exceeds available balance."
             }
 
+            val slDist = kotlin.math.abs(entryPrice - (stopLossPrice ?: entryPrice))
+            val actualRiskAmount = qtyBase * slDist
+            val feeEstimate = RiskCalculations.calculateFeeEstimate(
+                notionalValueUsdt = notional,
+                riskAmountUsdt = actualRiskAmount,
+                entryOrderType = entryOrderType
+            )
+            if (!feeEstimate.isFeeAcceptable) {
+                return "Order blocked: ${feeEstimate.feeWarning ?: "Fee too high relative to risk"}."
+            }
+
             val eval = RiskCalculations.evaluateIsolatedTrade(
                 IsolatedFuturesInput(
                     equityUsdt = equityUsdt,
@@ -1004,7 +1268,8 @@ class BybitPrivateApiClient(
                     takeProfitPrice = takeProfitPrice,
                     leverage = leverage,
                     direction = direction,
-                    symbol = symbol
+                    symbol = symbol,
+                    entryOrderType = entryOrderType
                 )
             )
             if (riskSettings.blockUnsafeLiquidation && !eval.isLiquidationSafe) {
@@ -1144,6 +1409,65 @@ class BybitPrivateApiClient(
             }
         }
 
+        internal fun parseOpenOrders(json: JSONObject): BybitApiResult<List<BybitOpenOrder>> {
+            return runCatching {
+                val list = json.optJSONObject("result")?.optJSONArray("list")
+                    ?: return BybitApiResult.Success(emptyList())
+
+                val activeStatuses = setOf("New", "PartiallyFilled", "Untriggered")
+                val result = mutableListOf<BybitOpenOrder>()
+                for (i in 0 until list.length()) {
+                    val o = list.optJSONObject(i) ?: continue
+                    val orderId = o.optString("orderId").trim()
+                    val symbol = o.optString("symbol").trim()
+                    val status = o.optString("orderStatus").trim()
+                    if (orderId.isEmpty() || symbol.isEmpty()) continue
+                    if (status.isNotEmpty() && activeStatuses.none { it.equals(status, ignoreCase = true) }) {
+                        continue
+                    }
+
+                    val side = o.optString("side")
+                    val reduceOnly = o.optBoolean("reduceOnly", false)
+                    val direction = when {
+                        side.equals("Buy", ignoreCase = true) -> "LONG"
+                        side.equals("Sell", ignoreCase = true) -> "SHORT"
+                        else -> "LONG"
+                    }
+                    val qty = o.optString("qty").toDoubleOrNull() ?: 0.0
+                    val leavesQty = o.optString("leavesQty").toDoubleOrNull() ?: qty
+                    val price = o.optString("price").toDoubleOrNull() ?: 0.0
+                    val stopLoss = o.optString("stopLoss").toDoubleOrNull() ?: 0.0
+                    val takeProfit = o.optString("takeProfit").toDoubleOrNull() ?: 0.0
+                    val positionIdx = o.optInt("positionIdx", 0)
+                    val createdTimeMs = o.optString("createdTime").toLongOrNull() ?: 0L
+
+                    result.add(
+                        BybitOpenOrder(
+                            orderId = orderId,
+                            orderLinkId = o.optString("orderLinkId"),
+                            symbol = symbol,
+                            side = side,
+                            direction = direction,
+                            orderType = o.optString("orderType"),
+                            price = price,
+                            qty = qty,
+                            leavesQty = leavesQty,
+                            timeInForce = o.optString("timeInForce"),
+                            reduceOnly = reduceOnly,
+                            orderStatus = status,
+                            positionIdx = positionIdx,
+                            stopLoss = stopLoss,
+                            takeProfit = takeProfit,
+                            createdTimeMs = createdTimeMs
+                        )
+                    )
+                }
+                BybitApiResult.Success(result.sortedByDescending { it.createdTimeMs })
+            }.getOrElse { ex ->
+                BybitApiResult.ApiError(message = "Failed to parse open orders: ${ex.message}")
+            }
+        }
+
         internal fun isPriceAlreadyPastStopError(retCode: Int?, message: String?): Boolean {
             if (retCode == RET_CODE_TRADING_STOP_NOT_MODIFIED) return true
             val lower = message?.lowercase(Locale.US).orEmpty()
@@ -1193,15 +1517,19 @@ class BybitPrivateApiClient(
             }
         }
 
-        internal fun formatOrderPrice(price: Double, symbol: String = ""): String {
+        internal fun formatOrderPrice(
+            price: Double,
+            symbol: String = "",
+            roundingMode: RoundingMode = RoundingMode.HALF_UP
+        ): String {
             if (price <= 0.0 || price.isNaN() || price.isInfinite()) return "0"
             val tick = tickSizeForSymbol(symbol, price)
             val tickBd = BigDecimal.valueOf(tick)
             val scale = tickBd.stripTrailingZeros().scale().coerceAtLeast(0)
             val quantized = BigDecimal.valueOf(price)
-                .divide(tickBd, 0, RoundingMode.HALF_UP)
+                .divide(tickBd, 0, roundingMode)
                 .multiply(tickBd)
-                .setScale(scale, RoundingMode.HALF_UP)
+                .setScale(scale, roundingMode)
             return quantized.toPlainString()
         }
     }

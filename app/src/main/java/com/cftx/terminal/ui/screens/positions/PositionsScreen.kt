@@ -132,7 +132,16 @@ fun PositionsScreen(
             }
         }
 
-        // 4. Active Position Details & Actions OR Clean Empty Position Card
+        // 4. Pending Limit (Maker) Entry Orders with 1-tap Cancel
+        if (uiState.pendingLimitOrders.isNotEmpty()) {
+            PendingLimitOrdersCard(
+                orders = uiState.pendingLimitOrders,
+                cancellingOrderId = uiState.cancellingOrderId,
+                onCancelOrder = viewModel::cancelPendingLimitOrder
+            )
+        }
+
+        // 5. Active Position Details & Actions OR Clean Empty Position Card
         val position = uiState.activePosition
         if (position != null) {
             ActivePositionControlCard(
@@ -144,7 +153,7 @@ fun PositionsScreen(
                 onPartialCloseOrEdit = viewModel::openPartialEditDialog,
                 onClosePosition100 = viewModel::requestClosePosition100
             )
-        } else {
+        } else if (uiState.pendingLimitOrders.isEmpty()) {
             EmptyPositionCard(onNavigateToSignals = onNavigateToSignals)
         }
 
@@ -909,6 +918,164 @@ private fun TpPlanRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+@Composable
+private fun PendingLimitOrdersCard(
+    orders: List<PendingLimitOrderUi>,
+    cancellingOrderId: String?,
+    onCancelOrder: (symbol: String, orderId: String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(CftxColors.Card)
+            .border(1.dp, CftxColors.ChartEntryCyan.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "PENDING LIMIT ORDERS (${orders.size})",
+                color = CftxColors.ChartEntryCyan,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 0.7.sp
+            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(CftxColors.ChartEntryCyan.copy(alpha = 0.16f))
+                    .border(1.dp, CftxColors.ChartEntryCyan.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 7.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = "MAKER POST-ONLY",
+                    color = CftxColors.ChartEntryCyan,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.4.sp
+                )
+            }
+        }
+
+        orders.forEachIndexed { index, order ->
+            if (index > 0) {
+                HorizontalDivider(thickness = 1.dp, color = CftxColors.BorderSubtle)
+            }
+            val isLong = order.direction.equals("LONG", ignoreCase = true)
+            val dirColor = if (isLong) CftxColors.LongGreen else CftxColors.ShortRed
+            val isCancelling = cancellingOrderId == order.orderId
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(CftxColors.InputSurface)
+                    .border(1.dp, CftxColors.Border, RoundedCornerShape(10.dp))
+                    .padding(11.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = order.symbol,
+                            color = CftxColors.TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Text(
+                            text = buildString {
+                                append(order.direction)
+                                order.leverage?.let { append(" ${it}x") }
+                            },
+                            color = dirColor,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { onCancelOrder(order.symbol, order.orderId) },
+                        enabled = !isCancelling,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, CftxColors.ShortRed.copy(alpha = 0.7f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = CftxColors.ShortRedSurface
+                        )
+                    ) {
+                        if (isCancelling) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                strokeWidth = 1.6.dp,
+                                color = CftxColors.ShortRed
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                        }
+                        Text(
+                            text = if (isCancelling) "CANCELLING…" else "CANCEL ORDER",
+                            color = CftxColors.ShortRed,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 0.4.sp
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "LIMIT: $${formatPrice(order.limitPrice)}",
+                        color = CftxColors.ChartEntryCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "QTY: ${formatBaseQty(order.qtyBase)} ${order.baseAsset}",
+                        color = CftxColors.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    if (order.stopLossPrice > 0.0) {
+                        Text(
+                            text = "SL: $${formatPrice(order.stopLossPrice)}",
+                            color = CftxColors.ShortRed,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    if (order.hasDeferredMultiTp && order.tp1Price > 0.0) {
+                        Text(
+                            text = "Auto Multi-TP laukia užsipildymo",
+                            color = CftxColors.ChartTp1Mint,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
         }
     }
 }

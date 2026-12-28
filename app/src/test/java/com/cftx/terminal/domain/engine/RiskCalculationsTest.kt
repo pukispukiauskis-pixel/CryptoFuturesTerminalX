@@ -368,4 +368,90 @@ class RiskCalculationsTest {
         assertFalse(unsafeLiq.isLiquidationSafe)
         assertFalse(unsafeLiq.canConfirm)
     }
+
+    @Test
+    fun feeGuard_blocksWhenWorstCaseFeesExceed10PercentOfRiskAndDifferentiatesMakerVsMarket() {
+        // Case 1: Tight 0.5% SL on $100 equity with 1% risk ($1.00) -> Notional = $200
+        // Market worst-case SL fee = $200 * 0.0011 = $0.22 (22% of $1 risk > 10%) -> BLOCKED
+        val marketTightSl = RiskCalculations.evaluateIsolatedTrade(
+            IsolatedFuturesInput(
+                equityUsdt = 100.0,
+                availableBalanceUsdt = 100.0,
+                riskPercent = 1.0,
+                entryPrice = 200.0,
+                stopLossPrice = 199.0, // 0.5% SL
+                takeProfitPrice = 202.5,
+                leverage = 5,
+                direction = TradeDirection.LONG,
+                symbol = "SOLUSDT",
+                entryOrderType = EntryOrderType.MARKET
+            )
+        )
+        assertEquals(0.15, marketTightSl.estimatedTpFeeUsdt, 0.0001)   // 200 * (0.00055 + 0.0002)
+        assertEquals(0.22, marketTightSl.worstCaseSlFeeUsdt, 0.0001)   // 200 * 0.0011
+        assertEquals(22.0, marketTightSl.feeToRiskPercent, 0.01)
+        assertFalse(marketTightSl.isFeeAcceptable)
+        assertFalse(marketTightSl.canConfirm)
+        assertTrue(marketTightSl.feeWarning!!.contains("Fee too high relative to risk"))
+
+        // Case 2: Same tight 0.5% SL with Limit (Maker) -> worst-case SL fee = $200 * 0.00075 = $0.15 (15% > 10%) -> BLOCKED
+        val makerTightSl = RiskCalculations.evaluateIsolatedTrade(
+            IsolatedFuturesInput(
+                equityUsdt = 100.0,
+                availableBalanceUsdt = 100.0,
+                riskPercent = 1.0,
+                entryPrice = 200.0,
+                stopLossPrice = 199.0, // 0.5% SL
+                takeProfitPrice = 202.5,
+                leverage = 5,
+                direction = TradeDirection.LONG,
+                symbol = "SOLUSDT",
+                entryOrderType = EntryOrderType.LIMIT_MAKER
+            )
+        )
+        assertEquals(0.08, makerTightSl.estimatedTpFeeUsdt, 0.0001)    // 200 * (0.0002 + 0.0002)
+        assertEquals(0.15, makerTightSl.worstCaseSlFeeUsdt, 0.0001)    // 200 * (0.0002 + 0.00055)
+        assertEquals(15.0, makerTightSl.feeToRiskPercent, 0.01)
+        assertFalse(makerTightSl.isFeeAcceptable)
+        assertFalse(makerTightSl.canConfirm)
+
+        // Case 3: 1.0% SL ($100 notional on $1 risk):
+        // - Market: $0.11 (11% > 10%) -> BLOCKED
+        // - Limit (Maker): $0.075 (7.5% <= 10%) -> ALLOWED!
+        val marketOnePctSl = RiskCalculations.evaluateIsolatedTrade(
+            IsolatedFuturesInput(
+                equityUsdt = 100.0,
+                availableBalanceUsdt = 100.0,
+                riskPercent = 1.0,
+                entryPrice = 200.0,
+                stopLossPrice = 198.0, // 1.0% SL
+                takeProfitPrice = 205.0,
+                leverage = 5,
+                direction = TradeDirection.LONG,
+                symbol = "SOLUSDT",
+                entryOrderType = EntryOrderType.MARKET
+            )
+        )
+        assertEquals(11.0, marketOnePctSl.feeToRiskPercent, 0.01)
+        assertFalse(marketOnePctSl.isFeeAcceptable)
+        assertFalse(marketOnePctSl.canConfirm)
+
+        val makerOnePctSl = RiskCalculations.evaluateIsolatedTrade(
+            IsolatedFuturesInput(
+                equityUsdt = 100.0,
+                availableBalanceUsdt = 100.0,
+                riskPercent = 1.0,
+                entryPrice = 200.0,
+                stopLossPrice = 198.0, // 1.0% SL
+                takeProfitPrice = 205.0,
+                leverage = 5,
+                direction = TradeDirection.LONG,
+                symbol = "SOLUSDT",
+                entryOrderType = EntryOrderType.LIMIT_MAKER
+            )
+        )
+        assertEquals(7.5, makerOnePctSl.feeToRiskPercent, 0.01)
+        assertTrue(makerOnePctSl.isFeeAcceptable)
+        assertTrue(makerOnePctSl.canConfirm)
+    }
 }

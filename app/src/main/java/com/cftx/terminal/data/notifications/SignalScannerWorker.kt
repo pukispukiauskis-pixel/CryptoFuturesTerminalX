@@ -112,6 +112,7 @@ class SignalScannerWorker(
                                 leverage = evalLeverage,
                                 btcTrendBias = btcTrendBias,
                                 enforceBtcAlignment = enforceBtcAlignment,
+                                entryOrderType = riskSettings.entryOrderType,
                                 nowMs = nowMs
                             )
 

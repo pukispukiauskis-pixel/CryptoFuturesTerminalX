@@ -148,6 +148,7 @@ private fun CftxRootNav(
                     watchlistStore = app.watchlistStore,
                     signalAlertStore = app.signalAlertStore,
                     signalInboxStore = app.signalInboxStore,
+                    pendingLimitOrderStore = app.pendingLimitOrderStore,
                     signalNotificationManager = app.signalNotificationManager,
                     bybitApiClient = app.bybitApiClient,
                     bybitPrivateApiClient = app.bybitPrivateApiClient,
